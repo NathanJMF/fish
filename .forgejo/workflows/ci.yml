@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CI: "true"
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  test-linux:
+    name: Build, Typecheck & Test (Linux x64)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Ensure non-root builder and xvfb-run readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then
+            id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+            chown -R builder:builder "$PWD"
+          fi
+          command -v xvfb-run >/dev/null 2>&1 || echo "xvfb-run not installed; running tests without virtual display"
+          node --version
+          pnpm --version
+
+      - name: Install, build, typecheck, and test as non-root builder
+        shell: bash
+        env:
+          ELECTRON_EXTRA_LAUNCH_ARGS: "--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --no-sandbox"
+        run: |
+          set -euo pipefail
+          CI_SCRIPT="$(mktemp /tmp/fish-ci-linux.XXXXXX.sh)"
+          trap 'rm -f "$CI_SCRIPT"' EXIT
+          cat > "$CI_SCRIPT" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          pnpm -r typecheck
+
+          test -f packages/protocol/contract-vectors/v1.json
+          node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm -r test
+          else
+            pnpm -r test
+          fi
+          EOF
+          chmod 755 "$CI_SCRIPT"
+
+          if [ "$(id -u)" -eq 0 ]; then
+            runuser -u builder -- env \
+              HOME=/home/builder \
+              CI=true \
+              CSC_IDENTITY_AUTO_DISCOVERY=false \
+              ELECTRON_EXTRA_LAUNCH_ARGS="$ELECTRON_EXTRA_LAUNCH_ARGS" \
+              ${NODE_EXTRA_CA_CERTS:+NODE_EXTRA_CA_CERTS="$NODE_EXTRA_CA_CERTS"} \
+              bash "$CI_SCRIPT"
+          else
+            bash "$CI_SCRIPT"
+          fi
+
+  test-windows:
+    name: Build, Typecheck & Test (Windows x64)
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Check toolchain versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --version
+          pnpm --version
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE" }
+
+      - name: Build all workspace packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r build failed with exit code $LASTEXITCODE" }
+
+      - name: Typecheck all workspace packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r typecheck
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r typecheck failed with exit code $LASTEXITCODE" }
+
+      - name: Verify protocol contract vectors
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'packages/protocol/contract-vectors/v1.json' -PathType Leaf)) {
+            throw 'Missing packages/protocol/contract-vectors/v1.json'
+          }
+          node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+          if ($LASTEXITCODE -ne 0) { throw "Contract vectors validation failed with exit code $LASTEXITCODE" }
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r test
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r test failed with exit code $LASTEXITCODE" }
+
+  test-arch:
+    name: Build, Typecheck & Test (Arch Linux x64)
+    runs-on: archlinux
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Install, build, typecheck, and test on Arch Linux
+        shell: bash
+        env:
+          ELECTRON_EXTRA_LAUNCH_ARGS: "--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --no-sandbox"
+        run: |
+          set -euo pipefail
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable || npm install -g pnpm
+          fi
+          node --version
+          pnpm --version
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          pnpm -r typecheck
+
+          test -f packages/protocol/contract-vectors/v1.json
+          node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm -r test
+          else
+            pnpm -r test
+          fi

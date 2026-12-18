@@ -1,0 +1,1949 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { z } from 'zod';
+import {
+  DialogTypeSchema,
+  KeyModifierSchema,
+  WaitConditionSchema,
+  WaitUntilSchema,
+  isAllowedNavigationUrl,
+  type ActionDelta,
+  type BrowserEvaluateResponse,
+  type BrowserHandleDialogResponse,
+  type BrowserNavigateResponse,
+  type BrowserScreenshotResponse,
+  type BrowserSnapshotResponse,
+  type BrowserUploadFileResponse,
+  type BrowserWaitResponse,
+  type CdpEventHandler,
+  type CdpSessionTransport,
+  type GuardedActionKind,
+  type RedactorGuard,
+  type SessionLock,
+  type SessionState,
+} from '@fish/protocol';
+
+export type DialogType = z.infer<typeof DialogTypeSchema>;
+export type KeyModifier = z.infer<typeof KeyModifierSchema>;
+export type WaitCondition = z.infer<typeof WaitConditionSchema>;
+export type WaitUntil = z.infer<typeof WaitUntilSchema>;
+
+import {
+  AriaSnapshotEngine,
+  type AriaRefEntry,
+  type AriaSnapshotResult,
+  type SnapshotMode,
+} from './aria-snapshot.js';
+import {
+  BrowserEngineError,
+  SessionLockError,
+  SessionLockImpl,
+} from './session-lock.js';
+import {
+  paintOpaqueMasks,
+  paintSomBadges,
+  type SomBox,
+} from './som-overlay.js';
+
+export interface ScrubbedConsoleError {
+  level: 'error' | 'warning';
+  text: string;
+  timestamp: string;
+}
+
+export interface PendingDialog {
+  type: DialogType;
+  message: string;
+  url: string;
+  defaultPrompt?: string;
+}
+
+export interface ActionDeltaWithOptionalSnapshot extends ActionDelta {
+  snapshot?: AriaSnapshotResult;
+  consoleErrors?: readonly ScrubbedConsoleError[];
+}
+
+export interface NavigateInput {
+  url: string;
+  waitUntil?: WaitUntil;
+  timeoutMs?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface NavigateResult extends BrowserNavigateResponse {
+  snapshot?: AriaSnapshotResult;
+}
+
+export interface SnapshotInput {
+  mode?: SnapshotMode;
+  interactiveOnly?: boolean;
+  maxChars?: number;
+  includeIframes?: boolean;
+}
+
+export interface SnapshotOutput extends BrowserSnapshotResponse {
+  mode: SnapshotMode;
+  refCount: number;
+}
+
+export interface ClickInput {
+  ref: string;
+  epoch?: number;
+  button?: 'left' | 'middle' | 'right';
+  clickCount?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface TypeInput {
+  ref: string;
+  text: string;
+  epoch?: number;
+  clear?: boolean;
+  submit?: boolean;
+  includeSnapshot?: boolean;
+}
+
+export interface SelectInput {
+  ref: string;
+  values: string[];
+  epoch?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface PressInput {
+  key: string;
+  ref?: string;
+  epoch?: number;
+  modifiers?: KeyModifier[];
+  includeSnapshot?: boolean;
+}
+
+export interface ScrollInput {
+  direction?: 'up' | 'down' | 'left' | 'right';
+  amount?: number;
+  ref?: string;
+  epoch?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface WaitInput {
+  condition: WaitCondition;
+  timeoutMs?: number;
+}
+
+export interface ScreenshotInput {
+  fullPage?: boolean;
+  annotated?: boolean;
+  format?: 'png' | 'jpeg';
+  quality?: number;
+}
+
+export interface EvaluateInput {
+  expression: string;
+  awaitPromise?: boolean;
+}
+
+export interface HandleDialogInput {
+  accept: boolean;
+  promptText?: string;
+}
+
+export interface UploadFileInput {
+  ref: string;
+  filePaths: string[];
+  epoch?: number;
+}
+
+export interface BrowserActionDriverOptions {
+  sessionId: string;
+  cdp: CdpSessionTransport;
+  redactor: RedactorGuard;
+  lock: SessionLock;
+  snapshotEngine?: AriaSnapshotEngine;
+  initialState?: SessionState;
+  blockedUploadPatterns?: readonly RegExp[];
+  maxConsoleErrors?: number;
+}
+
+interface CdpBoxModelResponse {
+  model?: {
+    content?: number[];
+    border?: number[];
+  };
+}
+
+interface CdpContentQuadsResponse {
+  quads?: number[][];
+}
+
+interface CdpLayoutMetricsResponse {
+  cssLayoutViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  layoutViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  cssVisualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  visualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  cssContentSize?: { width?: number; height?: number };
+  contentSize?: { width?: number; height?: number };
+}
+
+interface OopifRedactionSessionArg {
+  cdpSessionId: string;
+  frameId?: string;
+  offsetX?: number;
+  offsetY?: number;
+}
+
+type RedactorGuardWithOopif = RedactorGuard & {
+  getRedactionRects(
+    cdp: CdpSessionTransport,
+    oopifSessions?: readonly OopifRedactionSessionArg[],
+  ): Promise<
+    Array<{
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      frameId?: string;
+      backendNodeId?: number;
+    }>
+  >;
+};
+
+interface CdpNavigationHistoryResponse {
+  currentIndex?: number;
+  entries?: Array<{
+    id?: number;
+    url?: string;
+    title?: string;
+  }>;
+}
+
+const MODIFIER_BITS: Record<KeyModifier, number> = {
+  Alt: 1,
+  Control: 2,
+  Meta: 4,
+  Shift: 8,
+};
+
+const SPECIAL_KEY_CODES: Readonly<Record<string, { code: string; keyCode: number; text?: string }>> = {
+  Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+  Tab: { code: 'Tab', keyCode: 9 },
+  Escape: { code: 'Escape', keyCode: 27 },
+  Backspace: { code: 'Backspace', keyCode: 8 },
+  Delete: { code: 'Delete', keyCode: 46 },
+  Insert: { code: 'Insert', keyCode: 45 },
+  ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+  ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+  Home: { code: 'Home', keyCode: 36 },
+  End: { code: 'End', keyCode: 35 },
+  PageUp: { code: 'PageUp', keyCode: 33 },
+  PageDown: { code: 'PageDown', keyCode: 34 },
+  Space: { code: 'Space', keyCode: 32, text: ' ' },
+  ' ': { code: 'Space', keyCode: 32, text: ' ' },
+};
+
+const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
+  /\.kdbx($|\.)/i,
+  /(^|[/\\])\.(fish|fishtank)([/\\]|$)/i,
+  /(^|[/\\])\.config[/\\](fish|fishtank)([/\\]|$)/i,
+  /(^|[/\\])\.ssh([/\\]|$)/i,
+  /(^|[/\\])(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys)(\.|$)/i,
+  /%(local)?appdata%/i,
+  /\$appdata\b/i,
+  /(^|[/\\])appdata([/\\]|$)/i,
+  /(^|[/\\])(\.aws|\.gnupg|\.kube|\.netrc|\.npmrc|\.pypirc)([/\\]|$)/i,
+  /(^|[/\\])\.docker[/\\]config\.json$/i,
+  /\/etc\/(shadow|gshadow|passwd|master\.passwd)$/i,
+  /windows[/\\]system32[/\\]config[/\\]/i,
+];
+
+function parseModifierAlias(token: string): KeyModifier | null {
+  switch (token.toLowerCase()) {
+    case 'ctrl':
+    case 'control':
+      return 'Control';
+    case 'meta':
+    case 'cmd':
+    case 'command':
+    case 'super':
+    case 'win':
+      return 'Meta';
+    case 'alt':
+    case 'opt':
+    case 'option':
+      return 'Alt';
+    case 'shift':
+      return 'Shift';
+    default:
+      return null;
+  }
+}
+
+function canonicalizeKeyName(raw: string): string {
+  const trimmed = raw.trim();
+  switch (trimmed.toLowerCase()) {
+    case 'ins':
+    case 'insert':
+      return 'Insert';
+    case 'del':
+    case 'delete':
+      return 'Delete';
+    case 'esc':
+    case 'escape':
+      return 'Escape';
+    case 'return':
+    case 'enter':
+      return 'Enter';
+    case 'spacebar':
+    case 'space':
+      return ' ';
+    default:
+      return trimmed;
+  }
+}
+
+/**
+ * Normalizes a key chord (supporting both `modifiers: ['Control'], key: 'c'` and
+ * combined strings like `'Ctrl+C'`, `'Meta+X'`, `'Ctrl+Insert'`, `'Shift+Delete'`)
+ * and classifies whether it corresponds to a security-guarded action on tainted sessions.
+ */
+export function classifyGuardedShortcut(
+  rawKey: string,
+  explicitModifiers: readonly KeyModifier[] = [],
+): {
+  key: string;
+  modifiers: KeyModifier[];
+  guardedAction: GuardedActionKind | null;
+} {
+  const modSet = new Set<KeyModifier>(explicitModifiers);
+  let keyToken = rawKey;
+
+  if (rawKey.includes('+') && rawKey.length > 1) {
+    const parts = rawKey
+      .split('+')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length > 1) {
+      const last = parts[parts.length - 1]!;
+      let allPrefixAreMods = true;
+      const parsedMods: KeyModifier[] = [];
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const mod = parseModifierAlias(parts[i]!);
+        if (!mod) {
+          allPrefixAreMods = false;
+          break;
+        }
+        parsedMods.push(mod);
+      }
+      if (allPrefixAreMods) {
+        for (const mod of parsedMods) {
+          modSet.add(mod);
+        }
+        keyToken = last;
+      }
+    }
+  }
+
+  const key = canonicalizeKeyName(keyToken);
+  const lowerKey = key.toLowerCase();
+  const hasCtrl = modSet.has('Control');
+  const hasMeta = modSet.has('Meta');
+  const hasShift = modSet.has('Shift');
+
+  let guardedAction: GuardedActionKind | null = null;
+
+  if ((hasCtrl || hasMeta) && lowerKey === 'c') {
+    guardedAction = 'clipboard_copy';
+  } else if (hasCtrl && lowerKey === 'insert') {
+    guardedAction = 'clipboard_copy';
+  } else if ((hasCtrl || hasMeta) && lowerKey === 'x') {
+    guardedAction = 'clipboard_cut';
+  } else if (hasShift && lowerKey === 'delete') {
+    guardedAction = 'clipboard_cut';
+  } else if ((hasCtrl || hasMeta) && lowerKey === 'v') {
+    guardedAction = 'clipboard_paste';
+  } else if (hasShift && lowerKey === 'insert') {
+    guardedAction = 'clipboard_paste';
+  } else if ((hasCtrl || hasMeta) && lowerKey === 's') {
+    guardedAction = 'save_page';
+  } else if ((hasCtrl || hasMeta) && lowerKey === 'p') {
+    guardedAction = 'print';
+  } else if ((hasCtrl || hasMeta) && lowerKey === 'u') {
+    guardedAction = 'view_source';
+  }
+
+  return {
+    key,
+    modifiers: Array.from(modSet),
+    guardedAction,
+  };
+}
+
+function crossPlatformBasename(filePath: string): string {
+  return path.posix.basename(filePath.replace(/\\/g, '/'));
+}
+
+function assertCandidatePathsSafe(
+  rawPath: string,
+  candidates: readonly string[],
+  extraPatterns?: readonly RegExp[],
+): void {
+  const envDirs = [process.env['APPDATA'], process.env['LOCALAPPDATA']].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+
+  for (const dir of envDirs) {
+    const normDir = path.resolve(dir).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+    for (const candidate of candidates) {
+      const lowerCandidate = candidate.replace(/\\/g, '/').toLowerCase();
+      if (lowerCandidate === normDir || lowerCandidate.startsWith(`${normDir}/`)) {
+        throw new BrowserEngineError(
+          'SENSITIVE_PATH_BLOCKED',
+          `Uploading files from sensitive directory is blocked: "${crossPlatformBasename(rawPath)}"`,
+          { reason: 'appdata_blocked' },
+        );
+      }
+    }
+  }
+
+  const allPatterns = extraPatterns
+    ? [...SENSITIVE_PATH_PATTERNS, ...extraPatterns]
+    : SENSITIVE_PATH_PATTERNS;
+
+  for (const candidate of candidates) {
+    const normalized = candidate.replace(/\\/g, '/');
+    for (const pattern of allPatterns) {
+      if (pattern.test(candidate) || pattern.test(normalized)) {
+        throw new BrowserEngineError(
+          'SENSITIVE_PATH_BLOCKED',
+          `Uploading sensitive file path is blocked: "${crossPlatformBasename(rawPath)}"`,
+          { matchedPattern: pattern.source },
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Enforces the upload file blocklist with symlink resolution (`fs.realpathSync`)
+ * BEFORE path pattern matching, failing closed on missing/unresolvable paths.
+ *
+ * Blocks `.fish`, `.fishtank`, `.config/fish`, `.config/fishtank`, KeePass databases (`.kdbx`),
+ * SSH keys (`.ssh`), `%APPDATA%` / `AppData`, `.aws`, `.gnupg`, `.kube`, and other credential stores.
+ *
+ * Returns the canonical `fs.realpathSync` path for safe forwarding to `DOM.setFileInputFiles`.
+ */
+export function assertUploadPathAllowed(
+  rawPath: string,
+  extraPatterns?: readonly RegExp[],
+): string {
+  if (!rawPath || rawPath.trim().length === 0) {
+    throw new BrowserEngineError('INVALID_INPUT', 'Upload file path cannot be empty');
+  }
+  if (rawPath.includes('\0')) {
+    throw new BrowserEngineError(
+      'SENSITIVE_PATH_BLOCKED',
+      'Upload file path contains NUL byte',
+    );
+  }
+
+  const resolvedPath = path.resolve(rawPath);
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(rawPath);
+  } catch {
+    // Check raw/resolved strings against blocklist first so sensitive paths always report
+    // SENSITIVE_PATH_BLOCKED instead of acting as a file-existence oracle.
+    assertCandidatePathsSafe(rawPath, [rawPath, resolvedPath], extraPatterns);
+    throw new BrowserEngineError(
+      'INVALID_INPUT',
+      `Upload file path does not exist or cannot be resolved: "${crossPlatformBasename(rawPath)}"`,
+      { reason: 'path_unresolvable' },
+    );
+  }
+
+  // Match patterns against raw, path.resolve, AND symlink-resolved realpath!
+  assertCandidatePathsSafe(rawPath, [rawPath, resolvedPath, realPath], extraPatterns);
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realPath);
+  } catch {
+    throw new BrowserEngineError(
+      'INVALID_INPUT',
+      `Upload file path cannot be inspected: "${crossPlatformBasename(rawPath)}"`,
+      { reason: 'path_unresolvable' },
+    );
+  }
+
+  if (!stat.isFile()) {
+    throw new BrowserEngineError(
+      'INVALID_INPUT',
+      `Upload path must refer to a regular file: "${crossPlatformBasename(rawPath)}"`,
+      { reason: 'not_a_regular_file' },
+    );
+  }
+
+  return realPath;
+}
+
+function computeQuadBounds(quad: readonly number[]): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+} | null {
+  if (quad.length < 8) {
+    return null;
+  }
+  const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+  const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const width = maxX - minX;
+  const height = maxY - minY;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return {
+    x: minX,
+    y: minY,
+    width,
+    height,
+    cx: minX + width / 2,
+    cy: minY + height / 2,
+  };
+}
+
+function readPngDimensions(pngBuffer: Buffer): { width: number; height: number } {
+  // PNG IHDR chunk starts at byte 16: 4-byte big-endian width, 4-byte big-endian height.
+  if (pngBuffer.length >= 24 && pngBuffer[0] === 0x89 && pngBuffer[1] === 0x50) {
+    return {
+      width: pngBuffer.readUInt32BE(16),
+      height: pngBuffer.readUInt32BE(20),
+    };
+  }
+  return { width: 1, height: 1 };
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new SessionLockError('human_control_active', 'Operation aborted'),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new SessionLockError('human_control_active', 'Operation aborted'),
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function matchUrlPattern(url: string, pattern: string): boolean {
+  if (url.includes(pattern)) {
+    return true;
+  }
+  if (pattern.includes('*')) {
+    const escaped = pattern
+      .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*/g, '.*');
+    try {
+      return new RegExp(`^${escaped}$`).test(url);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function scrubDeepValue(value: unknown, redactor: RedactorGuard, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return redactor.scrubText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubDeepValue(item, redactor, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactor.scrubText(k)] = scrubDeepValue(v, redactor, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function assertNotAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new SessionLockError('human_control_active', 'Operation aborted');
+  }
+}
+
+/**
+ * Core browser automation driver over in-process CDP (`1.3`).
+ *
+ * Coordinates `CdpSessionTransport`, `AriaSnapshotEngine`, `RedactorGuard`,
+ * `SessionLock`, and pure Main-Process `pngjs` redaction/SoM compositing.
+ */
+export class BrowserActionDriver {
+  public readonly sessionId: string;
+  public readonly snapshotEngine: AriaSnapshotEngine;
+
+  private readonly cdp: CdpSessionTransport;
+  private readonly redactor: RedactorGuard;
+  private readonly lock: SessionLock;
+  private readonly blockedUploadPatterns?: readonly RegExp[];
+  private readonly maxConsoleErrors: number;
+
+  private state: SessionState;
+  private lastUrl = 'about:blank';
+  private lastTitle = '';
+  private lastObservedControlEpoch: number;
+  private pendingDialog: PendingDialog | null = null;
+  private readonly consoleErrors: ScrubbedConsoleError[] = [];
+  private readonly unsubscribeControl?: () => void;
+
+  private readonly onConsoleApiCalled: CdpEventHandler = (params) => {
+    const type = typeof params['type'] === 'string' ? params['type'] : '';
+    if (type !== 'error' && type !== 'assert' && type !== 'warning') {
+      return;
+    }
+    const args = Array.isArray(params['args'])
+      ? (params['args'] as Array<Record<string, unknown>>)
+      : [];
+    const parts = args.map((arg) => {
+      if (typeof arg['value'] === 'string') return arg['value'];
+      if (arg['value'] !== undefined) return String(arg['value']);
+      if (typeof arg['description'] === 'string') return arg['description'];
+      return '';
+    });
+    const rawText = parts.filter(Boolean).join(' ').trim();
+    if (rawText) {
+      this.recordConsoleError(type === 'warning' ? 'warning' : 'error', rawText);
+    }
+  };
+
+  private readonly onExceptionThrown: CdpEventHandler = (params) => {
+    const details = params['exceptionDetails'] as Record<string, unknown> | undefined;
+    const exception = details?.['exception'] as Record<string, unknown> | undefined;
+    const rawText =
+      (typeof exception?.['description'] === 'string' && exception['description']) ||
+      (typeof details?.['text'] === 'string' && details['text']) ||
+      'Uncaught exception';
+    this.recordConsoleError('error', rawText);
+  };
+
+  private readonly onLogEntryAdded: CdpEventHandler = (params) => {
+    const entry = params['entry'] as Record<string, unknown> | undefined;
+    const level = typeof entry?.['level'] === 'string' ? entry['level'] : '';
+    if (level !== 'error' && level !== 'warning') {
+      return;
+    }
+    const text = typeof entry?.['text'] === 'string' ? entry['text'] : '';
+    if (text) {
+      this.recordConsoleError(level, text);
+    }
+  };
+
+  private readonly onDialogOpening: CdpEventHandler = (params) => {
+    const rawType = typeof params['type'] === 'string' ? params['type'] : 'alert';
+    const validType: DialogType =
+      rawType === 'alert' ||
+      rawType === 'confirm' ||
+      rawType === 'prompt' ||
+      rawType === 'beforeunload'
+        ? rawType
+        : 'alert';
+    const rawMessage = typeof params['message'] === 'string' ? params['message'] : '';
+    const rawUrl = typeof params['url'] === 'string' ? params['url'] : '';
+    const rawPrompt =
+      typeof params['defaultPrompt'] === 'string' ? params['defaultPrompt'] : undefined;
+
+    const dialog: PendingDialog = {
+      type: validType,
+      message: this.redactor.scrubText(rawMessage),
+      url: this.redactor.scrubText(rawUrl),
+    };
+    if (rawPrompt !== undefined) {
+      dialog.defaultPrompt = this.redactor.scrubText(rawPrompt);
+    }
+    this.pendingDialog = dialog;
+  };
+
+  private readonly onDialogClosed: CdpEventHandler = () => {
+    this.pendingDialog = null;
+  };
+
+  public constructor(options: BrowserActionDriverOptions) {
+    this.sessionId = options.sessionId;
+    this.cdp = options.cdp;
+    this.redactor = options.redactor;
+    this.lock = options.lock;
+    this.snapshotEngine =
+      options.snapshotEngine ?? new AriaSnapshotEngine(options.cdp, options.redactor);
+    this.state = options.initialState ?? 'idle';
+    if (options.blockedUploadPatterns !== undefined) {
+      this.blockedUploadPatterns = options.blockedUploadPatterns;
+    }
+    this.maxConsoleErrors = options.maxConsoleErrors ?? 50;
+    this.lastObservedControlEpoch = this.lock.getControlEpoch();
+
+    // Wire automatic ARIA epoch invalidation on human takeover handback / resume.
+    if (this.lock instanceof SessionLockImpl) {
+      this.unsubscribeControl = this.lock.onControlChange((event) => {
+        this.lastObservedControlEpoch = event.controlEpoch;
+        if (!event.humanControl) {
+          this.snapshotEngine.bumpEpoch();
+        }
+      });
+    }
+
+    this.cdp.on('Runtime.consoleAPICalled', this.onConsoleApiCalled);
+    this.cdp.on('Runtime.exceptionThrown', this.onExceptionThrown);
+    this.cdp.on('Log.entryAdded', this.onLogEntryAdded);
+    this.cdp.on('Page.javascriptDialogOpening', this.onDialogOpening);
+    this.cdp.on('Page.javascriptDialogClosed', this.onDialogClosed);
+  }
+
+  public dispose(): void {
+    this.unsubscribeControl?.();
+    this.cdp.off('Runtime.consoleAPICalled', this.onConsoleApiCalled);
+    this.cdp.off('Runtime.exceptionThrown', this.onExceptionThrown);
+    this.cdp.off('Log.entryAdded', this.onLogEntryAdded);
+    this.cdp.off('Page.javascriptDialogOpening', this.onDialogOpening);
+    this.cdp.off('Page.javascriptDialogClosed', this.onDialogClosed);
+    this.snapshotEngine.dispose();
+  }
+
+  public getConsoleErrors(): readonly ScrubbedConsoleError[] {
+    return [...this.consoleErrors];
+  }
+
+  public clearConsoleErrors(): void {
+    this.consoleErrors.length = 0;
+  }
+
+  public getPendingDialog(): PendingDialog | null {
+    return this.pendingDialog ? { ...this.pendingDialog } : null;
+  }
+
+  /**
+   * Navigates the page after enforcing strict `http:` / `https:` / `about:blank` URL allowlist.
+   */
+  public async navigate(input: NavigateInput): Promise<NavigateResult> {
+    if (!isAllowedNavigationUrl(input.url)) {
+      throw new BrowserEngineError(
+        'NAVIGATION_BLOCKED',
+        `Disallowed navigation URL scheme or syntax: "${this.redactor.scrubText(input.url)}"`,
+        { url: this.redactor.scrubText(input.url) },
+      );
+    }
+
+    const waitUntil: WaitUntil = input.waitUntil ?? 'load';
+    const timeoutMs = input.timeoutMs ?? 30_000;
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      let loadPromise: Promise<void> | null = null;
+      let cancelLoadWait: (() => void) | null = null;
+
+      if (waitUntil !== 'commit') {
+        const eventName =
+          waitUntil === 'domcontentloaded'
+            ? 'Page.domContentEventFired'
+            : 'Page.loadEventFired';
+        const waiter = this.createCdpEventWaiter(eventName, timeoutMs, signal);
+        loadPromise = waiter.promise;
+        cancelLoadWait = waiter.cancel;
+      }
+
+      try {
+        const navResp = await this.cdp.send<{
+          frameId?: string;
+          loaderId?: string;
+          errorText?: string;
+        }>('Page.navigate', { url: input.url });
+
+        if (typeof navResp.errorText === 'string' && navResp.errorText.length > 0) {
+          cancelLoadWait?.();
+          throw new BrowserEngineError(
+            'NAVIGATION_BLOCKED',
+            `Navigation failed: ${this.redactor.scrubText(navResp.errorText)}`,
+            { errorText: this.redactor.scrubText(navResp.errorText) },
+          );
+        }
+
+        if (loadPromise && navResp.loaderId) {
+          await loadPromise;
+        } else {
+          cancelLoadWait?.();
+        }
+      } catch (err) {
+        cancelLoadWait?.();
+        throw err;
+      }
+
+      assertNotAborted(signal);
+      this.snapshotEngine.bumpEpoch();
+
+      const { url, title } = await this.readPageMeta(input.url);
+      this.lastUrl = url;
+      this.lastTitle = title;
+
+      let snapshot: AriaSnapshotResult | undefined;
+      if (input.includeSnapshot) {
+        snapshot = await this.snapshotEngine.capture({ mode: 'interactive' });
+      }
+
+      const result: NavigateResult = {
+        sessionId: this.sessionId,
+        url,
+        title,
+        status: input.url === 'about:blank' ? null : 200,
+        state: this.currentState(),
+        needsHumanReason: null,
+        ariaEpoch: this.snapshotEngine.getEpoch(),
+        controlEpoch: this.lock.getControlEpoch(),
+      };
+      if (snapshot) {
+        result.snapshot = snapshot;
+      }
+      return result;
+    });
+  }
+
+  /**
+   * Captures a compact, redacted YAML ARIA snapshot (`interactive`, `full`, or `diff`).
+   */
+  public async snapshot(input?: SnapshotInput): Promise<SnapshotOutput> {
+    const mode: SnapshotMode =
+      input?.mode ?? (input?.interactiveOnly === false ? 'full' : 'interactive');
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const snap = await this.snapshotEngine.capture({
+        mode,
+        maxChars: input?.maxChars,
+        includeIframes: input?.includeIframes ?? true,
+      });
+
+      const meta = await this.readPageMeta(snap.url || this.lastUrl, snap.title || this.lastTitle);
+      this.lastUrl = meta.url;
+      this.lastTitle = meta.title;
+
+      return {
+        sessionId: this.sessionId,
+        url: meta.url,
+        title: meta.title,
+        ariaEpoch: snap.epoch,
+        controlEpoch: this.lock.getControlEpoch(),
+        secretTainted: this.redactor.isSessionTainted(),
+        truncated: snap.truncated,
+        yaml: snap.yaml,
+        mode: snap.mode,
+        refCount: snap.refCount,
+      };
+    });
+  }
+
+  /**
+   * Clicks an element resolved by compact ARIA ref (`@e1`, `@f1e4`).
+   */
+  public async click(input: ClickInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    const button = input.button ?? 'left';
+    const clickCount = input.clickCount ?? 1;
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+
+      if (button === 'right') {
+        this.assertGuardedAction({
+          kind: 'context_menu',
+          backendNodeId: entry.backendNodeId,
+          ref: input.ref,
+          isHumanControl: false,
+        });
+      }
+
+      this.assertGuardedAction({
+        kind: 'click',
+        backendNodeId: entry.backendNodeId,
+        ref: input.ref,
+        isHumanControl: false,
+      });
+
+      await this.scrollIntoViewSafe(entry);
+      const box = await this.getElementBox(entry);
+      if (!box) {
+        throw new BrowserEngineError(
+          'ELEMENT_NOT_FOUND',
+          `Could not resolve clickable bounding box for ref "${input.ref}"`,
+          { ref: input.ref, backendNodeId: entry.backendNodeId },
+        );
+      }
+
+      const buttonsMask = button === 'left' ? 1 : button === 'right' ? 2 : 4;
+      await this.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: box.cx, y: box.cy, button: 'none', buttons: 0 },
+        entry.cdpSessionId,
+      );
+
+      for (let i = 1; i <= clickCount; i += 1) {
+        assertNotAborted(signal);
+        await this.cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mousePressed',
+            x: box.cx,
+            y: box.cy,
+            button,
+            buttons: buttonsMask,
+            clickCount: i,
+          },
+          entry.cdpSessionId,
+        );
+        await this.cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseReleased',
+            x: box.cx,
+            y: box.cy,
+            button,
+            buttons: 0,
+            clickCount: i,
+          },
+          entry.cdpSessionId,
+        );
+      }
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Focuses and types text into an element resolved by compact ARIA ref.
+   */
+  public async type(input: TypeInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+      this.assertGuardedAction({
+        kind: 'type',
+        backendNodeId: entry.backendNodeId,
+        ref: input.ref,
+        clearing: Boolean(input.clear),
+        isHumanControl: false,
+      });
+      await this.cdp.send(
+        'DOM.focus',
+        { backendNodeId: entry.backendNodeId },
+        entry.cdpSessionId,
+      );
+
+      if (input.clear) {
+        // Select-all + Backspace (never uses clipboard cut/copy).
+        await this.dispatchSingleKey('a', ['Control'], entry.cdpSessionId);
+        await this.dispatchSingleKey('Backspace', [], entry.cdpSessionId);
+      }
+
+      assertNotAborted(signal);
+      if (input.text.length > 0) {
+        await this.cdp.send(
+          'Input.insertText',
+          { text: input.text },
+          entry.cdpSessionId,
+        );
+      }
+
+      if (input.submit) {
+        assertNotAborted(signal);
+        await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
+      }
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Selects option value(s) in a `<select>` / combobox element.
+   */
+  public async select(input: SelectInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    if (input.values.length === 0) {
+      throw new BrowserEngineError('INVALID_INPUT', 'select requires at least one value');
+    }
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+      this.assertGuardedAction({
+        kind: 'focus',
+        backendNodeId: entry.backendNodeId,
+        ref: input.ref,
+        isHumanControl: false,
+      });
+      await this.cdp.send(
+        'DOM.focus',
+        { backendNodeId: entry.backendNodeId },
+        entry.cdpSessionId,
+      );
+
+      if (!this.redactor.isSessionTainted()) {
+        // Untainted session: select exact option values cleanly via DOM.resolveNode + callFunctionOn.
+        const resolved = await this.cdp.send<{ object?: { objectId?: string } }>(
+          'DOM.resolveNode',
+          { backendNodeId: entry.backendNodeId },
+          entry.cdpSessionId,
+        );
+        const objectId = resolved.object?.objectId;
+        if (objectId) {
+          await this.cdp.send(
+            'Runtime.callFunctionOn',
+            {
+              objectId,
+              functionDeclaration: `function(values) {
+                const targetSet = new Set(values);
+                if (this.options) {
+                  for (const opt of Array.from(this.options)) {
+                    opt.selected = targetSet.has(opt.value) || targetSet.has((opt.textContent || '').trim());
+                  }
+                } else {
+                  this.value = values[0] ?? '';
+                }
+                this.dispatchEvent(new Event('input', { bubbles: true }));
+                this.dispatchEvent(new Event('change', { bubbles: true }));
+              }`,
+              arguments: [{ value: input.values }],
+              returnByValue: true,
+            },
+            entry.cdpSessionId,
+          );
+          return this.buildActionDelta(input.includeSnapshot === true);
+        }
+      }
+
+      // Tainted session fallback: zero JS execution — typeahead first value + Enter.
+      const firstVal = input.values[0]!;
+      await this.cdp.send('Input.insertText', { text: firstVal }, entry.cdpSessionId);
+      await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Dispatches a keyboard press, enforcing clipboard/save/print/view-source lockdown
+   * via `RedactorGuard.assertActionAllowed` on tainted sessions.
+   */
+  public async press(input: PressInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    const classified = classifyGuardedShortcut(input.key, input.modifiers ?? []);
+
+    // Enforce guarded shortcut policy BEFORE touching CDP!
+    if (classified.guardedAction !== null) {
+      this.assertGuardedAction({
+        kind: classified.guardedAction,
+        ref: input.ref,
+        isHumanControl: false,
+      });
+    }
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      let targetSessionId: string | undefined;
+      let targetBackendNodeId: number | undefined;
+      if (input.ref) {
+        const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+        targetSessionId = entry.cdpSessionId;
+        targetBackendNodeId = entry.backendNodeId;
+        this.assertGuardedAction({
+          kind: 'press',
+          backendNodeId: entry.backendNodeId,
+          ref: input.ref,
+          key: classified.key,
+          modifiers: classified.modifiers,
+          isHumanControl: false,
+        });
+        await this.cdp.send(
+          'DOM.focus',
+          { backendNodeId: entry.backendNodeId },
+          targetSessionId,
+        );
+      }
+
+      // Re-check inside lock with resolved backendNodeId to prevent TOCTOU races.
+      if (classified.guardedAction !== null) {
+        this.assertGuardedAction({
+          kind: classified.guardedAction,
+          backendNodeId: targetBackendNodeId,
+          ref: input.ref,
+          isHumanControl: false,
+        });
+      }
+
+      await this.dispatchSingleKey(classified.key, classified.modifiers, targetSessionId);
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Scrolls the page or brings a referenced element into view.
+   */
+  public async scroll(input: ScrollInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    const amount = input.amount ?? 600;
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      let wheelX = 100;
+      let wheelY = 100;
+      let targetSessionId: string | undefined;
+
+      if (input.ref) {
+        const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+        targetSessionId = entry.cdpSessionId;
+        await this.scrollIntoViewSafe(entry);
+        const box = await this.getElementBox(entry);
+        if (box) {
+          wheelX = box.cx;
+          wheelY = box.cy;
+        }
+      }
+
+      const direction = input.direction ?? (input.ref ? undefined : 'down');
+      if (direction) {
+        const deltaX = direction === 'right' ? amount : direction === 'left' ? -amount : 0;
+        const deltaY = direction === 'down' ? amount : direction === 'up' ? -amount : 0;
+        await this.cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseWheel',
+            x: wheelX,
+            y: wheelY,
+            deltaX,
+            deltaY,
+          },
+          targetSessionId,
+        );
+      }
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Waits for time, text, URL, load state, or ref appearance (abortable on human takeover or pause).
+   */
+  public async wait(input: WaitInput): Promise<BrowserWaitResponse> {
+    const timeoutMs = input.timeoutMs ?? 15_000;
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const startedAt = Date.now();
+      let matched = false;
+      const condition = input.condition;
+
+      switch (condition.kind) {
+        case 'time': {
+          await abortableSleep(Math.min(condition.ms, timeoutMs), signal);
+          matched = true;
+          break;
+        }
+
+        case 'text': {
+          const deadline = startedAt + timeoutMs;
+          while (Date.now() <= deadline) {
+            assertNotAborted(signal);
+            const snap = await this.snapshotEngine.capture({ mode: 'full' });
+            if (snap.yaml.includes(condition.text)) {
+              matched = true;
+              break;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            await abortableSleep(Math.min(150, remaining), signal);
+          }
+          break;
+        }
+
+        case 'url': {
+          const deadline = startedAt + timeoutMs;
+          while (Date.now() <= deadline) {
+            assertNotAborted(signal);
+            const meta = await this.readPageMeta(this.lastUrl);
+            if (matchUrlPattern(meta.url, condition.pattern)) {
+              matched = true;
+              break;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            await abortableSleep(Math.min(150, remaining), signal);
+          }
+          break;
+        }
+
+        case 'load': {
+          const eventName =
+            condition.state === 'domcontentloaded'
+              ? 'Page.domContentEventFired'
+              : 'Page.loadEventFired';
+          const waiter = this.createCdpEventWaiter(eventName, timeoutMs, signal);
+          try {
+            await waiter.promise;
+            matched = true;
+          } catch (err) {
+            if (err instanceof BrowserEngineError && err.code === 'TIMEOUT') {
+              matched = false;
+            } else {
+              throw err;
+            }
+          }
+          break;
+        }
+
+        case 'ref': {
+          const deadline = startedAt + timeoutMs;
+          while (Date.now() <= deadline) {
+            assertNotAborted(signal);
+            try {
+              this.snapshotEngine.resolveRef(condition.ref);
+              matched = true;
+              break;
+            } catch {
+              // Refresh snapshot and check again.
+              await this.snapshotEngine.capture({ mode: 'interactive' });
+              try {
+                this.snapshotEngine.resolveRef(condition.ref);
+                matched = true;
+                break;
+              } catch {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) break;
+                await abortableSleep(Math.min(150, remaining), signal);
+              }
+            }
+          }
+          break;
+        }
+      }
+
+      const meta = await this.readPageMeta(this.lastUrl, this.lastTitle);
+      this.lastUrl = meta.url;
+      this.lastTitle = meta.title;
+
+      return {
+        sessionId: this.sessionId,
+        matched,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        url: meta.url,
+        title: meta.title,
+        ariaEpoch: this.snapshotEngine.getEpoch(),
+        controlEpoch: this.lock.getControlEpoch(),
+      };
+    });
+  }
+
+  /**
+   * Captures a PNG screenshot, ALWAYS applying DPI-scaled opaque redaction masks from
+   * `RedactorGuard.getRedactionRects`, and optionally compositing Set-of-Mark (`annotated: true`)
+   * badges purely in Main Process AFTER redaction.
+   */
+  public async screenshot(input?: ScreenshotInput): Promise<BrowserScreenshotResponse> {
+    const fullPage = input?.fullPage ?? false;
+    const annotated = input?.annotated ?? false;
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const metrics = await this.safeGetLayoutMetrics();
+      const layoutWidth = fullPage
+        ? (metrics?.cssContentSize?.width ??
+          metrics?.contentSize?.width ??
+          metrics?.cssLayoutViewport?.clientWidth ??
+          metrics?.layoutViewport?.clientWidth)
+        : (metrics?.cssLayoutViewport?.clientWidth ??
+          metrics?.layoutViewport?.clientWidth ??
+          metrics?.cssVisualViewport?.clientWidth ??
+          metrics?.visualViewport?.clientWidth);
+
+      const layoutHeight = fullPage
+        ? (metrics?.cssContentSize?.height ??
+          metrics?.contentSize?.height ??
+          metrics?.cssLayoutViewport?.clientHeight ??
+          metrics?.layoutViewport?.clientHeight)
+        : (metrics?.cssLayoutViewport?.clientHeight ??
+          metrics?.layoutViewport?.clientHeight ??
+          metrics?.cssVisualViewport?.clientHeight ??
+          metrics?.visualViewport?.clientHeight);
+
+      const rawPageX = fullPage
+        ? (metrics?.cssVisualViewport?.pageX ??
+          metrics?.cssLayoutViewport?.pageX ??
+          metrics?.layoutViewport?.pageX ??
+          0)
+        : 0;
+      const rawPageY = fullPage
+        ? (metrics?.cssVisualViewport?.pageY ??
+          metrics?.cssLayoutViewport?.pageY ??
+          metrics?.layoutViewport?.pageY ??
+          0)
+        : 0;
+      const scrollOffsetX = Number.isFinite(rawPageX) ? rawPageX : 0;
+      const scrollOffsetY = Number.isFinite(rawPageY) ? rawPageY : 0;
+
+      const captureResp = await this.cdp.send<{ data: string }>('Page.captureScreenshot', {
+        format: 'png',
+        captureBeyondViewport: fullPage,
+      });
+
+      assertNotAborted(signal);
+      let pngBuffer: Buffer = Buffer.from(captureResp.data, 'base64');
+
+      // Resolve any attached OOPIF iframe viewport offsets once for both redaction masks and SoM boxes.
+      const attachedIframes = this.snapshotEngine.getAttachedIframeTargets();
+      const oopifSessions: OopifRedactionSessionArg[] = [];
+      const oopifOffsetBySession = new Map<string, { offsetX: number; offsetY: number }>();
+      for (const iframeTarget of attachedIframes) {
+        const offset = await this.safeGetIframeOffset(iframeTarget.targetId);
+        oopifOffsetBySession.set(iframeTarget.cdpSessionId, offset);
+        oopifSessions.push({
+          cdpSessionId: iframeTarget.cdpSessionId,
+          frameId: iframeTarget.targetId,
+          offsetX: offset.offsetX,
+          offsetY: offset.offsetY,
+        });
+      }
+
+      // 1. ALWAYS fetch and paint opaque DPI-scaled redaction masks FIRST.
+      const rawRedactionRects =
+        oopifSessions.length > 0
+          ? await (this.redactor as RedactorGuardWithOopif).getRedactionRects(
+              this.cdp,
+              oopifSessions,
+            )
+          : await this.redactor.getRedactionRects(this.cdp);
+      const redactionRects =
+        scrollOffsetX !== 0 || scrollOffsetY !== 0
+          ? rawRedactionRects.map((rect) => ({
+              ...rect,
+              x: rect.x + scrollOffsetX,
+              y: rect.y + scrollOffsetY,
+            }))
+          : rawRedactionRects;
+      if (redactionRects.length > 0) {
+        pngBuffer = paintOpaqueMasks(pngBuffer, redactionRects, {
+          layoutWidth,
+          layoutHeight,
+        });
+      }
+
+      // 2. Optionally composite Set-of-Mark badges in Main Process AFTER redaction masks.
+      if (annotated) {
+        let refs = this.snapshotEngine.getCurrentRefs();
+        if (refs.length === 0) {
+          await this.snapshotEngine.capture({ mode: 'interactive' });
+          refs = this.snapshotEngine.getCurrentRefs();
+        }
+        const boxes: SomBox[] = [];
+        for (const entry of refs) {
+          assertNotAborted(signal);
+          const box = await this.getElementBox(entry);
+          if (box) {
+            const iframeOffset = entry.cdpSessionId
+              ? oopifOffsetBySession.get(entry.cdpSessionId)
+              : undefined;
+            boxes.push({
+              ref: entry.ref,
+              x: box.x + (iframeOffset?.offsetX ?? 0) + scrollOffsetX,
+              y: box.y + (iframeOffset?.offsetY ?? 0) + scrollOffsetY,
+              width: box.width,
+              height: box.height,
+              role: entry.role,
+            });
+          }
+        }
+        if (boxes.length > 0) {
+          pngBuffer = paintSomBadges(pngBuffer, boxes, {
+            layoutWidth,
+            layoutHeight,
+          });
+        }
+      }
+
+      const { width, height } = readPngDimensions(pngBuffer);
+
+      return {
+        sessionId: this.sessionId,
+        mimeType: 'image/png',
+        dataBase64: pngBuffer.toString('base64'),
+        width,
+        height,
+        annotated,
+        redacted: redactionRects.length > 0 || this.redactor.isSessionTainted(),
+        ariaEpoch: this.snapshotEngine.getEpoch(),
+        controlEpoch: this.lock.getControlEpoch(),
+      };
+    });
+  }
+
+  /**
+   * Evaluates JavaScript in the page.
+   * HARD-BLOCKED permanently on any secret-tainted session via `RedactorGuard.assertEvaluateAllowed()`.
+   */
+  public async evaluate(input: EvaluateInput): Promise<BrowserEvaluateResponse> {
+    // Strictly assert BEFORE locking or calling CDP.
+    this.assertEvaluatePolicy();
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      // Re-assert inside the lock to eliminate any TOCTOU window.
+      this.assertEvaluatePolicy();
+
+      const resp = await this.cdp.send<{
+        result?: { value?: unknown; description?: string; type?: string };
+        exceptionDetails?: {
+          text?: string;
+          exception?: { description?: string };
+        };
+      }>('Runtime.evaluate', {
+        expression: input.expression,
+        awaitPromise: input.awaitPromise ?? true,
+        returnByValue: true,
+      });
+
+      if (resp.exceptionDetails) {
+        const rawErr =
+          resp.exceptionDetails.exception?.description ??
+          resp.exceptionDetails.text ??
+          'Evaluation threw an exception';
+        throw new BrowserEngineError('INTERNAL_ERROR', this.redactor.scrubText(rawErr));
+      }
+
+      const rawValue =
+        resp.result?.value !== undefined ? resp.result.value : resp.result?.description;
+      const scrubbed = scrubDeepValue(rawValue, this.redactor);
+
+      return {
+        sessionId: this.sessionId,
+        value: scrubbed,
+        truncated: false,
+      };
+    });
+  }
+
+  /**
+   * Handles an open JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`),
+   * returning scrubbed dialog text.
+   */
+  public async handleDialog(input: HandleDialogInput): Promise<BrowserHandleDialogResponse> {
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const active = this.pendingDialog;
+      await this.cdp.send('Page.handleJavaScriptDialog', {
+        accept: input.accept,
+        ...(input.promptText !== undefined ? { promptText: input.promptText } : {}),
+      });
+
+      this.pendingDialog = null;
+
+      return {
+        sessionId: this.sessionId,
+        handled: true,
+        dialogType: active?.type ?? null,
+        message: active ? this.redactor.scrubText(active.message) : null,
+        ariaEpoch: this.snapshotEngine.getEpoch(),
+        controlEpoch: this.lock.getControlEpoch(),
+      };
+    });
+  }
+
+  /**
+   * Sets files on an `<input type="file">` element after resolving symlinks via `fs.realpathSync`
+   * and strictly blocking sensitive paths (`.fish`, `.fishtank`, `.config/fish`, `.kdbx`, `.ssh`, `%APPDATA%`, etc.).
+   */
+  public async uploadFile(input: UploadFileInput): Promise<BrowserUploadFileResponse> {
+    if (input.filePaths.length === 0) {
+      throw new BrowserEngineError('INVALID_INPUT', 'uploadFile requires at least one file path');
+    }
+
+    const canonicalPaths: string[] = [];
+    for (const filePath of input.filePaths) {
+      canonicalPaths.push(assertUploadPathAllowed(filePath, this.blockedUploadPatterns));
+    }
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+      await this.cdp.send(
+        'DOM.setFileInputFiles',
+        {
+          backendNodeId: entry.backendNodeId,
+          files: canonicalPaths,
+        },
+        entry.cdpSessionId,
+      );
+
+      return {
+        sessionId: this.sessionId,
+        uploadedCount: canonicalPaths.length,
+        fileNames: input.filePaths.map((p) => crossPlatformBasename(p)),
+        ariaEpoch: this.snapshotEngine.getEpoch(),
+        controlEpoch: this.lock.getControlEpoch(),
+      };
+    });
+  }
+
+  private assertEvaluatePolicy(): void {
+    try {
+      this.redactor.assertEvaluateAllowed();
+    } catch (err) {
+      if (err instanceof BrowserEngineError) {
+        throw err;
+      }
+      throw new BrowserEngineError(
+        'SECRET_TAINTED_BLOCKED',
+        err instanceof Error
+          ? this.redactor.scrubText(err.message)
+          : 'browser_evaluate is permanently blocked on secret-tainted sessions',
+      );
+    }
+
+    if (this.redactor.isSessionTainted()) {
+      throw new BrowserEngineError(
+        'SECRET_TAINTED_BLOCKED',
+        'browser_evaluate is permanently blocked on secret-tainted sessions',
+      );
+    }
+  }
+
+  private assertGuardedAction(action: {
+    kind: GuardedActionKind;
+    backendNodeId?: number;
+    ref?: string;
+    isHumanControl?: boolean;
+    clearing?: boolean;
+    key?: string;
+    modifiers?: readonly string[];
+  }): void {
+    try {
+      this.redactor.assertActionAllowed(action);
+    } catch (err) {
+      if (err instanceof BrowserEngineError) {
+        throw err;
+      }
+      throw new BrowserEngineError(
+        'SECRET_TAINTED_BLOCKED',
+        err instanceof Error
+          ? this.redactor.scrubText(err.message)
+          : `Action "${action.kind}" is blocked on secret-tainted sessions`,
+        { action: action.kind },
+      );
+    }
+  }
+
+  private syncControlEpoch(controlEpoch: number): void {
+    if (controlEpoch !== this.lastObservedControlEpoch) {
+      this.lastObservedControlEpoch = controlEpoch;
+      this.snapshotEngine.bumpEpoch();
+    }
+  }
+
+  private currentState(): SessionState {
+    if (this.lock.isHumanControl()) {
+      return 'human_control';
+    }
+    if (this.lock.isPaused()) {
+      return 'paused';
+    }
+    if (this.lock.isNonPreemptibleActive()) {
+      return 'keeper_fill';
+    }
+    return this.state;
+  }
+
+  private recordConsoleError(level: 'error' | 'warning', rawText: string): void {
+    const scrubbed = this.redactor.scrubText(rawText);
+    this.consoleErrors.push({
+      level,
+      text: scrubbed,
+      timestamp: new Date().toISOString(),
+    });
+    if (this.consoleErrors.length > this.maxConsoleErrors) {
+      this.consoleErrors.splice(0, this.consoleErrors.length - this.maxConsoleErrors);
+    }
+  }
+
+  private async dispatchSingleKey(
+    key: string,
+    modifiers: readonly KeyModifier[],
+    cdpSessionId?: string,
+  ): Promise<void> {
+    let modifierMask = 0;
+    for (const mod of modifiers) {
+      modifierMask |= MODIFIER_BITS[mod];
+    }
+
+    const special = SPECIAL_KEY_CODES[key];
+    const hasCommandModifier =
+      modifiers.includes('Control') ||
+      modifiers.includes('Meta') ||
+      modifiers.includes('Alt');
+
+    const isPrintable = !hasCommandModifier && key.length === 1;
+    const text = special?.text ?? (isPrintable ? key : undefined);
+    const code =
+      special?.code ??
+      (key.length === 1 && /[a-z]/i.test(key)
+        ? `Key${key.toUpperCase()}`
+        : key.length === 1 && /[0-9]/.test(key)
+          ? `Digit${key}`
+          : key);
+    const windowsVirtualKeyCode =
+      special?.keyCode ??
+      (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+
+    await this.cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: text ? 'keyDown' : 'rawKeyDown',
+        key,
+        code,
+        windowsVirtualKeyCode,
+        nativeVirtualKeyCode: windowsVirtualKeyCode,
+        modifiers: modifierMask,
+        ...(text !== undefined ? { text, unmodifiedText: text } : {}),
+      },
+      cdpSessionId,
+    );
+
+    await this.cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: 'keyUp',
+        key,
+        code,
+        windowsVirtualKeyCode,
+        nativeVirtualKeyCode: windowsVirtualKeyCode,
+        modifiers: modifierMask,
+      },
+      cdpSessionId,
+    );
+  }
+
+  private async scrollIntoViewSafe(entry: AriaRefEntry): Promise<void> {
+    try {
+      await this.cdp.send(
+        'DOM.scrollIntoViewIfNeeded',
+        { backendNodeId: entry.backendNodeId },
+        entry.cdpSessionId,
+      );
+    } catch {
+      // Element may already be visible or transport may not implement scrollIntoViewIfNeeded.
+    }
+  }
+
+  private async getElementBox(entry: AriaRefEntry): Promise<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    cx: number;
+    cy: number;
+  } | null> {
+    try {
+      const boxResp = await this.cdp.send<CdpBoxModelResponse>(
+        'DOM.getBoxModel',
+        { backendNodeId: entry.backendNodeId },
+        entry.cdpSessionId,
+      );
+      const quad = boxResp.model?.border ?? boxResp.model?.content;
+      if (quad) {
+        const bounds = computeQuadBounds(quad);
+        if (bounds) {
+          return bounds;
+        }
+      }
+    } catch {
+      // Fallback to DOM.getContentQuads below.
+    }
+
+    try {
+      const quadsResp = await this.cdp.send<CdpContentQuadsResponse>(
+        'DOM.getContentQuads',
+        { backendNodeId: entry.backendNodeId },
+        entry.cdpSessionId,
+      );
+      const firstQuad = quadsResp.quads?.[0];
+      if (firstQuad) {
+        return computeQuadBounds(firstQuad);
+      }
+    } catch {
+      return null;
+    }
+
+    return null;
+  }
+
+  private async safeGetLayoutMetrics(): Promise<CdpLayoutMetricsResponse | undefined> {
+    try {
+      return await this.cdp.send<CdpLayoutMetricsResponse>('Page.getLayoutMetrics', {});
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async safeGetIframeOffset(frameId: string): Promise<{ offsetX: number; offsetY: number }> {
+    try {
+      const owner = await this.cdp.send<{ backendNodeId?: number }>('DOM.getFrameOwner', {
+        frameId,
+      });
+      const backendNodeId = owner?.backendNodeId;
+      if (typeof backendNodeId !== 'number' || !Number.isInteger(backendNodeId) || backendNodeId <= 0) {
+        return { offsetX: 0, offsetY: 0 };
+      }
+      try {
+        const quadsResp = await this.cdp.send<CdpContentQuadsResponse>('DOM.getContentQuads', {
+          backendNodeId,
+        });
+        const firstQuad = quadsResp?.quads?.[0];
+        if (firstQuad) {
+          const bounds = computeQuadBounds(firstQuad);
+          if (bounds) {
+            return { offsetX: bounds.x, offsetY: bounds.y };
+          }
+        }
+      } catch {
+        // Fallback to DOM.getBoxModel below.
+      }
+      const boxResp = await this.cdp.send<CdpBoxModelResponse>('DOM.getBoxModel', {
+        backendNodeId,
+      });
+      const quad = boxResp?.model?.content ?? boxResp?.model?.border;
+      if (quad) {
+        const bounds = computeQuadBounds(quad);
+        if (bounds) {
+          return { offsetX: bounds.x, offsetY: bounds.y };
+        }
+      }
+    } catch {
+      // Best-effort when DOM.getFrameOwner is unavailable.
+    }
+    return { offsetX: 0, offsetY: 0 };
+  }
+
+  private async readPageMeta(
+    fallbackUrl: string,
+    fallbackTitle = '',
+  ): Promise<{ url: string; title: string }> {
+    try {
+      const hist = await this.cdp.send<CdpNavigationHistoryResponse>(
+        'Page.getNavigationHistory',
+        {},
+      );
+      const idx = hist.currentIndex ?? -1;
+      const entry =
+        idx >= 0 && hist.entries && idx < hist.entries.length
+          ? hist.entries[idx]
+          : hist.entries?.[hist.entries.length - 1];
+      const rawUrl = entry?.url ?? fallbackUrl;
+      const rawTitle = entry?.title ?? fallbackTitle;
+      return {
+        url: this.redactor.scrubText(rawUrl),
+        title: this.redactor.scrubText(rawTitle),
+      };
+    } catch {
+      return {
+        url: this.redactor.scrubText(fallbackUrl),
+        title: this.redactor.scrubText(fallbackTitle),
+      };
+    }
+  }
+
+  private async buildActionDelta(
+    includeSnapshot: boolean,
+  ): Promise<ActionDeltaWithOptionalSnapshot> {
+    const prevUrl = this.lastUrl;
+    const prevTitle = this.lastTitle;
+    const { url, title } = await this.readPageMeta(prevUrl, prevTitle);
+
+    const urlChanged = url !== prevUrl;
+    const titleChanged = title !== prevTitle;
+    this.lastUrl = url;
+    this.lastTitle = title;
+
+    if (urlChanged) {
+      this.snapshotEngine.bumpEpoch();
+    }
+
+    let snapshot: AriaSnapshotResult | undefined;
+    if (includeSnapshot) {
+      snapshot = await this.snapshotEngine.capture({ mode: 'interactive' });
+    }
+
+    const delta: ActionDeltaWithOptionalSnapshot = {
+      sessionId: this.sessionId,
+      url,
+      title,
+      state: this.currentState(),
+      ariaEpoch: this.snapshotEngine.getEpoch(),
+      controlEpoch: this.lock.getControlEpoch(),
+      urlChanged,
+      titleChanged,
+      dialogOpen: this.pendingDialog !== null,
+      secretTainted: this.redactor.isSessionTainted(),
+    };
+
+    if (snapshot) {
+      delta.snapshot = snapshot;
+    }
+
+    return delta;
+  }
+
+  private createCdpEventWaiter(
+    eventName: string,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): { promise: Promise<void>; cancel: () => void } {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let handler: CdpEventHandler | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (handler) {
+        this.cdp.off(eventName, handler);
+        handler = undefined;
+      }
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = undefined;
+      }
+    };
+
+    const promise = new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        settled = true;
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new SessionLockError('human_control_active', 'Operation aborted'),
+        );
+        return;
+      }
+
+      handler = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new SessionLockError('human_control_active', 'Operation aborted'),
+        );
+      };
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new BrowserEngineError(
+            'TIMEOUT',
+            `Timed out after ${timeoutMs}ms waiting for ${eventName}`,
+            { eventName, timeoutMs },
+          ),
+        );
+      }, timeoutMs);
+
+      this.cdp.on(eventName, handler);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    const cancel = (): void => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+      }
+    };
+
+    return { promise, cancel };
+  }
+}

@@ -1,0 +1,38 @@
+# User systemd unit for Fish headless agent browser runtime.
+#
+# Install per-user:
+#   mkdir -p ~/.config/systemd/user
+#   install -m 0644 fish.service ~/.config/systemd/user/fish.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fish.service
+#   loginctl enable-linger "$USER"
+#
+# Running as a user unit preserves XDG_RUNTIME_DIR=/run/user/%U so Fish can
+# reach Keeper's local consumer pipe ($XDG_RUNTIME_DIR/keeper/consumer.sock).
+
+[Unit]
+Description=Fish Headless Agent Browser Runtime
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/fish-xvfb-wrapper.sh
+
+# KillMode=mixed sends SIGTERM ONLY to MainPID (fish-xvfb-wrapper.sh), allowing
+# the wrapper to forward SIGTERM to fish-runtime and await graceful RAM
+# zeroization BEFORE stopping Xvfb, while SIGKILL still cleans the cgroup if
+# TimeoutStopSec expires.
+KillMode=mixed
+TimeoutStopSec=25
+
+Restart=always
+RestartSec=3
+MemoryMax=4G
+
+# IMPORTANT: Do NOT set NoNewPrivileges=yes here.
+# Chromium's SUID chrome-sandbox (mode 4755) fallback on linux-hardened kernels
+# requires privilege elevation when unprivileged user namespaces are disabled.
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,56 @@
+# Maintainer: Fish Contributors <agents@example.invalid>
+# Update sha256sums from the release SHA256SUMS.txt before building with makepkg.
+
+pkgname=fish-runtime-bin
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Headless Keeper-native agent browser runtime"
+arch=('x86_64')
+url="https://example.invalid/fish"
+license=('MIT')
+depends=(
+  'xorg-server-xvfb'
+  'xorg-xauth'
+  'gtk3'
+  'nss'
+  'alsa-lib'
+  'libxss'
+  'libxtst'
+  'at-spi2-core'
+  'libdrm'
+  'mesa'
+)
+provides=('fish-runtime')
+conflicts=('fish-runtime')
+options=('!strip')
+source=(
+  "fish-${pkgver}-linux-x64.tar.gz"
+  "fish-xvfb-wrapper.sh"
+  "fish.service"
+)
+sha256sums=(
+  'SKIP'
+  'SKIP'
+  'SKIP'
+)
+
+package() {
+  install -dm755 "${pkgdir}/opt/fish-runtime"
+  cp -a "${srcdir}/fish-${pkgver}-linux-x64/." "${pkgdir}/opt/fish-runtime/"
+
+  # Ensure SUID chrome-sandbox fallback works on linux-hardened kernels.
+  if [[ ! -f "${pkgdir}/opt/fish-runtime/chrome-sandbox" ]]; then
+    echo "ERROR: expected chrome-sandbox binary missing from unpacked runtime" >&2
+    return 1
+  fi
+  chown root:root "${pkgdir}/opt/fish-runtime/chrome-sandbox"
+  chmod 4755 "${pkgdir}/opt/fish-runtime/chrome-sandbox"
+
+  # Install Xvfb launch wrapper and systemd user unit.
+  install -Dm755 "${srcdir}/fish-xvfb-wrapper.sh" "${pkgdir}/usr/bin/fish-xvfb-wrapper.sh"
+  install -Dm644 "${srcdir}/fish.service" "${pkgdir}/usr/lib/systemd/user/fish.service"
+
+  # Symlink main runtime executable into PATH.
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /opt/fish-runtime/fish-runtime "${pkgdir}/usr/bin/fish-runtime"
+}

@@ -1,0 +1,15 @@
+# AppArmor profile for Fish headless Electron runtime on Ubuntu 24.04 / 26.04+.
+# Matches the electron-builder .deb install path (/opt/Fish/fish-runtime) and
+# enables Chromium sandbox: true via unprivileged user namespaces without
+# requiring a SUID chrome-sandbox binary.
+#
+# Install:
+#   sudo install -m 0644 fish-runtime /etc/apparmor.d/fish-runtime
+#   sudo apparmor_parser -r /etc/apparmor.d/fish-runtime
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile fish-runtime /opt/Fish/fish-runtime flags=(unconfined) {
+  userns,
+}

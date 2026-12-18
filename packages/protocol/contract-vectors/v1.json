@@ -1,0 +1,710 @@
+{
+  "$comment": "Canonical @fish/protocol v1 contract vectors shared by Fish and Fishtank CI.",
+  "protocolVersion": "0.2.0",
+  "ownerProtocolMajor": 1,
+  "ownerProtocolMinor": 0,
+  "binaryFrames": {
+    "valid": [
+      {
+        "name": "basic_thumb_frame",
+        "hex": "465401000000000142793d710740000001e0010e0007736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expected": {
+          "version": 1,
+          "flags": 0,
+          "seq": 1,
+          "timestampMs": 1734480000000,
+          "viewportWidth": 480,
+          "viewportHeight": 270,
+          "sessionId": "sess_01",
+          "immediateCapture": false,
+          "takeoverTier": false,
+          "payloadHex": "ffd8ffe000104a4649460001ffd9"
+        }
+      },
+      {
+        "name": "takeover_immediate_frame",
+        "hex": "465401050000002a42793d71078e280005a003840010736573732d74616b656f7665725f3939ffd8ffe000104a4649460001ffd9",
+        "expected": {
+          "version": 1,
+          "flags": 5,
+          "seq": 42,
+          "timestampMs": 1734480001250.5,
+          "viewportWidth": 1440,
+          "viewportHeight": 900,
+          "sessionId": "sess-takeover_99",
+          "immediateCapture": true,
+          "takeoverTier": true,
+          "payloadHex": "ffd8ffe000104a4649460001ffd9"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "too_short_24_bytes",
+        "hex": "465401000000000142793d710740000001e0010e00077365",
+        "expectedErrorCode": "frame_too_short"
+      },
+      {
+        "name": "bad_magic",
+        "hex": "465801000000000142793d710740000001e0010e0007736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_magic"
+      },
+      {
+        "name": "unsupported_version_2",
+        "hex": "465402000000000142793d710740000001e0010e0007736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "unsupported_version"
+      },
+      {
+        "name": "zero_seq",
+        "hex": "465401000000000042793d710740000001e0010e0007736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_seq"
+      },
+      {
+        "name": "zero_session_id_length",
+        "hex": "465401000000000142793d710740000001e0010e0000736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_session_id_length"
+      },
+      {
+        "name": "session_id_length_129",
+        "hex": "465401000000000142793d710740000001e0010e0081736573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_session_id_length"
+      },
+      {
+        "name": "invalid_session_id_chars",
+        "hex": "465401000000000142793d710740000001e0010e00072f6573735f3031ffd8ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_session_id"
+      },
+      {
+        "name": "truncated_header",
+        "hex": "465401000000000142793d710740000001e0010e001e73657373",
+        "expectedErrorCode": "truncated_header"
+      },
+      {
+        "name": "non_jpeg_payload_magic",
+        "hex": "465401000000000142793d710740000001e0010e0007736573735f30318950ffe000104a4649460001ffd9",
+        "expectedErrorCode": "invalid_jpeg_magic"
+      }
+    ]
+  },
+  "sessionSummaries": {
+    "valid": [
+      {
+        "sessionId": "sess_router_01",
+        "title": "Example Router Admin",
+        "url": "https://192.168.10.1/",
+        "origin": "https://192.168.10.1",
+        "state": "idle",
+        "needsHumanReason": null,
+        "needsHumanMessage": null,
+        "secretTainted": false,
+        "controlEpoch": 1,
+        "ariaEpoch": 3,
+        "parentSessionId": null,
+        "createdAt": "2026-12-18T00:00:00.000Z",
+        "updatedAt": "2026-12-18T00:00:05.000Z",
+        "label": "Router",
+        "adblockBlockedCount": 4,
+        "pauseReason": null,
+        "ownerOnly": false,
+        "pendingDialog": null,
+        "pendingAuth": null
+      },
+      {
+        "sessionId": "sess_paused_02",
+        "title": "Billing Portal",
+        "url": "https://portal.example.com/checkout",
+        "origin": "https://portal.example.com",
+        "state": "paused",
+        "needsHumanReason": "auth_401",
+        "needsHumanMessage": "Takeover disconnected; paused fail-closed",
+        "secretTainted": true,
+        "controlEpoch": 7,
+        "ariaEpoch": 12,
+        "parentSessionId": null,
+        "createdAt": "2026-12-18T00:01:00.000Z",
+        "updatedAt": "2026-12-18T00:02:00.000Z",
+        "adblockBlockedCount": 0,
+        "pauseReason": "takeover_grace_expired",
+        "ownerOnly": true,
+        "pendingDialog": {
+          "type": "confirm",
+          "message": "Apply settings?"
+        },
+        "pendingAuth": {
+          "host": "router.example.local",
+          "port": 443,
+          "realm": "Admin Area",
+          "scheme": "Basic",
+          "url": "https://router.example.local/admin"
+        }
+      }
+    ],
+    "forwardCompatExtraFields": {
+      "sessionId": "sess_future_03",
+      "title": "Future Minor DTO",
+      "url": "https://example.com/",
+      "origin": "https://example.com",
+      "state": "working",
+      "secretTainted": false,
+      "controlEpoch": 2,
+      "ariaEpoch": 2,
+      "createdAt": "2026-12-18T00:00:00.000Z",
+      "updatedAt": "2026-12-18T00:00:01.000Z",
+      "futureMinorFieldV1_2": { "experimental": true }
+    },
+    "invalid": [
+      {
+        "sessionId": "bad/session",
+        "title": "Bad",
+        "url": "https://example.com/",
+        "origin": "https://example.com",
+        "state": "idle",
+        "secretTainted": false,
+        "controlEpoch": 0,
+        "ariaEpoch": 0,
+        "createdAt": "2026-12-18T00:00:00.000Z",
+        "updatedAt": "2026-12-18T00:00:00.000Z"
+      },
+      {
+        "sessionId": "sess_bad_state",
+        "title": "Bad State",
+        "url": "https://example.com/",
+        "origin": "https://example.com",
+        "state": "unknown_state",
+        "secretTainted": false,
+        "controlEpoch": 0,
+        "ariaEpoch": 0,
+        "createdAt": "2026-12-18T00:00:00.000Z",
+        "updatedAt": "2026-12-18T00:00:00.000Z"
+      }
+    ]
+  },
+  "remoteInputEvents": {
+    "valid": [
+      {
+        "kind": "mouse",
+        "action": "mousePressed",
+        "x": 640.5,
+        "y": 320,
+        "button": "left",
+        "buttons": 1,
+        "clickCount": 1,
+        "modifiers": 0
+      },
+      {
+        "kind": "mouse",
+        "action": "mouseWheel",
+        "x": 500,
+        "y": 400,
+        "deltaX": 0,
+        "deltaY": 120,
+        "modifiers": 2
+      },
+      {
+        "kind": "key",
+        "action": "keyDown",
+        "key": "Enter",
+        "code": "Enter",
+        "text": "\r",
+        "windowsVirtualKeyCode": 13,
+        "location": 0,
+        "isKeypad": false,
+        "autoRepeat": false,
+        "modifiers": 0
+      },
+      {
+        "kind": "insertText",
+        "text": "hello world"
+      },
+      {
+        "kind": "navigate",
+        "action": "goto",
+        "url": "https://example.com/login"
+      },
+      {
+        "kind": "navigate",
+        "action": "reload"
+      },
+      {
+        "kind": "viewport",
+        "width": 1280,
+        "height": 720,
+        "deviceScaleFactor": 2
+      },
+      {
+        "kind": "selectChoose",
+        "values": ["option_a", "option_b"]
+      }
+    ],
+    "invalid": [
+      {
+        "kind": "navigate",
+        "action": "goto"
+      },
+      {
+        "kind": "navigate",
+        "action": "goto",
+        "url": "javascript:alert(1)"
+      },
+      {
+        "kind": "viewport",
+        "width": 100,
+        "height": 100
+      },
+      {
+        "kind": "key",
+        "action": "keyDown",
+        "key": "a",
+        "code": "KeyA",
+        "modifiers": 99
+      }
+    ]
+  },
+  "wsClientMessages": {
+    "valid": [
+      {
+        "type": "hello",
+        "clientId": "dashboard-01",
+        "clientName": "Fishtank Global View",
+        "clientVersion": "0.2.0",
+        "protocolMajor": 1,
+        "protocolMinor": 0,
+        "capabilities": ["binary_frames_v1", "select_popover_v1"]
+      },
+      {
+        "type": "ping",
+        "ts": 1734480000000
+      },
+      {
+        "type": "stream.subscribe",
+        "subscriptions": {
+          "sess_01": "thumb",
+          "sess_02": "takeover",
+          "sess_03": "none"
+        }
+      },
+      {
+        "type": "stream.ack",
+        "sessionId": "sess_01",
+        "seq": 15
+      },
+      {
+        "type": "takeover.acquire",
+        "sessionId": "sess_01",
+        "takeoverId": "0123456789abcdef0123456789abcdef",
+        "force": false
+      },
+      {
+        "type": "takeover.heartbeat",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123"
+      },
+      {
+        "type": "takeover.release",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "humanNote": "Completed MFA check",
+        "keepViewport": false
+      },
+      {
+        "type": "takeover.select_choose",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "values": ["WPA3"]
+      },
+      {
+        "type": "input.mouse",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "action": "mouseMoved",
+        "x": 120,
+        "y": 240,
+        "modifiers": 0
+      },
+      {
+        "type": "input.key",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "action": "keyDown",
+        "key": "Tab",
+        "code": "Tab",
+        "windowsVirtualKeyCode": 9,
+        "modifiers": 8
+      },
+      {
+        "type": "input.insertText",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "text": "pasted text"
+      },
+      {
+        "type": "input.navigate",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "action": "goto",
+        "url": "https://example.com/"
+      },
+      {
+        "type": "input.viewport",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 1.5
+      },
+      {
+        "type": "dialog.handle",
+        "sessionId": "sess_01",
+        "accept": true,
+        "promptText": "yes"
+      },
+      {
+        "type": "auth401.respond",
+        "sessionId": "sess_01",
+        "username": "operator",
+        "password": "example-test-value"
+      },
+      {
+        "type": "auth401.cancel",
+        "sessionId": "sess_01"
+      }
+    ],
+    "invalid": [
+      {
+        "type": "takeover.acquire",
+        "sessionId": "sess_01",
+        "takeoverId": "short"
+      },
+      {
+        "type": "input.navigate",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "action": "goto",
+        "url": "file:///etc/passwd"
+      },
+      {
+        "type": "stream.ack",
+        "sessionId": "sess_01",
+        "seq": 0
+      }
+    ]
+  },
+  "wsServerMessages": {
+    "valid": [
+      {
+        "type": "welcome",
+        "protocolMajor": 1,
+        "protocolMinor": 0,
+        "capabilities": ["binary_frames_v1", "adblock_v1"],
+        "nodeInfo": {
+          "nodeId": "node-example-01",
+          "nodeName": "Example Worker Node",
+          "fishVersion": "0.2.0",
+          "protocolMajor": 1,
+          "protocolMinor": 0,
+          "capabilities": ["binary_frames_v1", "adblock_v1"],
+          "hostname": "worker-01.example.local",
+          "platform": "linux",
+          "arch": "x64",
+          "keeperStatus": {
+            "state": "paired_ram",
+            "consumerId": "fish",
+            "pipePath": "/run/user/1000/keeper/consumer.sock",
+            "keychainStorage": "ram_only",
+            "keeperVersion": "0.3.1",
+            "lastCheckedAt": "2026-12-18T00:00:00.000Z",
+            "errorMessage": null
+          },
+          "trustedLanCidrs": ["192.168.10.0/24"],
+          "adblock": {
+            "enabled": true,
+            "status": "ready",
+            "totalBlocked": 12,
+            "malwareBlocked": 2,
+            "adsBlocked": 10,
+            "malwareRuleCount": 180000,
+            "adsRuleCount": 95000,
+            "lastRefreshedAt": "2026-12-18T00:00:00.000Z",
+            "bypassDomains": ["docs.example.com"],
+            "allowMalwareDomains": []
+          },
+          "uptimeSec": 3600,
+          "activeSessions": 1,
+          "maxSessions": 16
+        },
+        "sessions": [],
+        "pendingTls": [],
+        "tlsPins": [],
+        "recentActivity": [
+          {
+            "id": "evt_future_1",
+            "sessionId": "sess_01",
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "kind": "future_minor_event_kind",
+            "summary": "Forward-compatible event kind"
+          }
+        ]
+      },
+      {
+        "type": "pong",
+        "ts": 1734480000000,
+        "serverTs": 1734480000012
+      },
+      {
+        "type": "error",
+        "code": "keeper_fill_active",
+        "message": "Cannot pause while Keeper fill is active",
+        "retryable": true,
+        "requestType": "takeover.acquire",
+        "sessionId": "sess_01"
+      },
+      {
+        "type": "takeover.acquired",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "leaseExpiresAt": "2026-12-18T00:00:30.000Z",
+        "viewport": { "width": 1280, "height": 720 }
+      },
+      {
+        "type": "takeover.released",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 3
+      },
+      {
+        "type": "sessions.snapshot",
+        "sessions": []
+      },
+      {
+        "type": "session.closed",
+        "sessionId": "sess_01",
+        "reason": "owner_closed"
+      },
+      {
+        "type": "privacy.mask",
+        "sessionId": "sess_01",
+        "active": true,
+        "reason": "keeper_fill"
+      },
+      {
+        "type": "dialog.opened",
+        "sessionId": "sess_01",
+        "dialog": {
+          "type": "prompt",
+          "message": "Enter tag",
+          "defaultPrompt": "v1"
+        }
+      },
+      {
+        "type": "dialog.closed",
+        "sessionId": "sess_01",
+        "accepted": true
+      },
+      {
+        "type": "auth401.pending",
+        "sessionId": "sess_01",
+        "auth": {
+          "host": "router.example.local",
+          "port": 443,
+          "realm": "Admin",
+          "scheme": "Basic",
+          "url": "https://router.example.local/"
+        }
+      },
+      {
+        "type": "auth401.resolved",
+        "sessionId": "sess_01",
+        "cancelled": false
+      },
+      {
+        "type": "activity.event",
+        "event": {
+          "id": "evt_2",
+          "sessionId": "sess_01",
+          "timestamp": "2026-12-18T00:00:10.000Z",
+          "kind": "adblock_blocked",
+          "summary": "Blocked ads request to tracker.example.com"
+        }
+      },
+      {
+        "type": "takeover.state",
+        "sessionId": "sess_01",
+        "status": "grace_disconnected",
+        "holderClientId": "dashboard-01",
+        "holderClientName": "Fishtank Global View",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "leaseExpiresAt": null,
+        "graceExpiresAt": "2026-12-18T00:01:15.000Z"
+      },
+      {
+        "type": "takeover.revoked",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "reason": "forced_transfer",
+        "newHolderClientId": "dashboard-02"
+      },
+      {
+        "type": "takeover.cursor",
+        "sessionId": "sess_01",
+        "cursor": "pointer"
+      },
+      {
+        "type": "takeover.select_opened",
+        "sessionId": "sess_01",
+        "rect": { "x": 100, "y": 200, "width": 180, "height": 32 },
+        "options": [
+          { "value": "a", "label": "Alpha", "disabled": false, "selected": true },
+          { "value": "b", "label": "Beta", "disabled": false, "selected": false }
+        ],
+        "selectedValues": ["a"],
+        "multiple": false
+      },
+      {
+        "type": "takeover.file_chooser_opened",
+        "sessionId": "sess_01",
+        "mode": "selectSingle"
+      },
+      {
+        "type": "node.metrics",
+        "nodeId": "node-example-01",
+        "timestamp": "2026-12-18T00:00:20.000Z",
+        "cpuPercent": 4.2,
+        "rssBytes": 134217728,
+        "activeSessions": 2,
+        "connectedOwners": 1,
+        "adblockTotalBlocked": 15,
+        "uptimeSec": 3620
+      }
+    ],
+    "forwardCompatUnknownType": {
+      "type": "future.telemetry.v1_2",
+      "nodeId": "node-example-01",
+      "payload": { "samples": [1, 2, 3] }
+    },
+    "forwardCompatExtraFields": {
+      "type": "takeover.cursor",
+      "sessionId": "sess_01",
+      "cursor": "text",
+      "futureHotspotX": 4
+    }
+  },
+  "adblockStats": {
+    "valid": [
+      {
+        "enabled": true,
+        "status": "ready",
+        "totalBlocked": 42,
+        "malwareBlocked": 3,
+        "adsBlocked": 39,
+        "malwareRuleCount": 150000,
+        "adsRuleCount": 85000,
+        "lastRefreshedAt": "2026-12-18T00:00:00.000Z",
+        "bypassDomains": ["example.com", ".docs.example.com"],
+        "allowMalwareDomains": []
+      }
+    ],
+    "invalid": [
+      {
+        "enabled": true,
+        "totalBlocked": -1,
+        "malwareBlocked": 0,
+        "adsBlocked": 0,
+        "malwareRuleCount": 0,
+        "adsRuleCount": 0,
+        "bypassDomains": []
+      },
+      {
+        "enabled": true,
+        "totalBlocked": 0,
+        "malwareBlocked": 0,
+        "adsBlocked": 0,
+        "malwareRuleCount": 0,
+        "adsRuleCount": 0,
+        "bypassDomains": ["https://evil.example/list.txt"]
+      }
+    ]
+  },
+  "fishNodeConfigs": {
+    "valid": [
+      {},
+      {
+        "nodeId": "worker-01",
+        "nodeName": "Example Linux Worker",
+        "agentHost": "127.0.0.1",
+        "agentPort": 17420,
+        "ownerHost": "192.0.2.10",
+        "ownerPort": 17421,
+        "ownerAllowedCidrs": ["127.0.0.0/8", "::1/128", "10.10.0.0/24", "192.168.10.0/24", "fc00::/7"],
+        "mtlsOnly": false,
+        "trustedLanCidrs": ["10.10.0.0/24", "192.168.10.0/24"],
+        "keeperConsumerId": "fish",
+        "adblock": {
+          "enabled": true,
+          "bypassDomains": [".example.org"],
+          "allowMalwareDomains": [],
+          "autoRefresh": false
+        },
+        "discovery": {
+          "enabled": false,
+          "registryUrl": "https://registry.example.local:8443/api/v1/nodes",
+          "intervalMs": 30000,
+          "announceHost": "192.0.2.10"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "unknownConfigKey": true
+      },
+      {
+        "ownerAllowedCidrs": ["0.0.0.0/0"]
+      },
+      {
+        "ownerAllowedCidrs": ["::/0"]
+      },
+      {
+        "trustedLanCidrs": ["127.0.0.0/8"]
+      },
+      {
+        "discovery": {
+          "enabled": true,
+          "registryUrl": "http://insecure.example.local/nodes"
+        }
+      }
+    ]
+  },
+  "cidrParsing": {
+    "valid": [
+      "127.0.0.0/8",
+      "10.0.0.0/8",
+      "192.168.10.0/24",
+      "100.64.0.0/10",
+      "192.0.2.10/32",
+      "::1/128",
+      "fc00::/7",
+      "fe80::/10",
+      "2001:db8::/32"
+    ],
+    "invalid": [
+      "0.0.0.0/0",
+      "::/0",
+      "192.168.10.1/24",
+      "fe80::1/10",
+      "fc00::1/7",
+      "::ffff:192.168.10.0/120",
+      "10.0.0.1",
+      "10.0.0.0/33",
+      "::1/129",
+      "*"
+    ]
+  }
+}

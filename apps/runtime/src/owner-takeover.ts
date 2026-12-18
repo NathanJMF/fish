@@ -1,0 +1,930 @@
+import crypto from 'node:crypto';
+import {
+  RemoteInputDispatcher,
+  SessionLockError,
+} from '@fish/browser-engine';
+import { OwnerPlaneError } from '@fish/control-plane';
+import {
+  AllowedNavigationUrlSchema,
+  type RemoteInputEvent,
+  type RemoteMouseEvent,
+  type SessionId,
+  type TakeoverRevokedPayload,
+  type TakeoverSelectOpenedPayload,
+  type TakeoverStatePayload,
+  type TakeoverStatus,
+  type Viewport,
+} from '@fish/protocol';
+import type { ScreencastManager } from './screencast.js';
+import type { ManagedAgentSession, SessionManager } from './session-manager.js';
+
+export const DEFAULT_TAKEOVER_LEASE_MS = 30_000;
+export const DEFAULT_TAKEOVER_GRACE_MS = 45_000;
+export const DEFAULT_TAKEOVER_ACQUIRE_TIMEOUT_MS = 5_000;
+export const MIN_TAKEOVER_ID_LENGTH = 16;
+export const MAX_HUMAN_NOTE_LENGTH = 1_000;
+export const CONTINUOUS_INPUT_MIN_INTERVAL_MS = Math.floor(1000 / 120); // 120 Hz
+
+export interface TakeoverAcquireParams {
+  sessionId: SessionId;
+  clientId: string;
+  clientName: string;
+  takeoverId: string;
+  force?: boolean;
+}
+
+export interface TakeoverAcquiredResult {
+  sessionId: SessionId;
+  leaseId: string;
+  controlEpoch: number;
+  leaseExpiresAt: string;
+  viewport: Viewport;
+}
+
+export interface TakeoverReleaseParams {
+  sessionId: SessionId;
+  clientId: string;
+  leaseId: string;
+  humanNote?: string;
+  keepViewport?: boolean;
+  pause?: boolean;
+}
+
+export interface TakeoverReleasedResult {
+  sessionId: SessionId;
+  leaseId: string;
+  controlEpoch: number;
+}
+
+export interface OwnerTakeoverManagerOptions {
+  sessionManager: SessionManager;
+  screencastManager?: ScreencastManager;
+  leaseDurationMs?: number;
+  disconnectGraceMs?: number;
+  acquireTimeoutMs?: number;
+  continuousInputIntervalMs?: number;
+  onClearClipboardIfTainted?: (sessionId: SessionId) => void | Promise<void>;
+  onTakeoverState?: (state: TakeoverStatePayload) => void;
+  onTakeoverRevoked?: (targetClientId: string | null, payload: TakeoverRevokedPayload) => void;
+  onSelectOpened?: (targetClientId: string, payload: TakeoverSelectOpenedPayload) => void;
+  now?: () => number;
+}
+
+interface SessionTakeoverRecord {
+  sessionId: SessionId;
+  status: TakeoverStatus | 'releasing';
+  holderClientId: string | null;
+  holderClientName: string | null;
+  takeoverId: string | null;
+  leaseId: string | null;
+  controlEpoch: number;
+  leaseExpiresAtMs: number | null;
+  leaseTimer: ReturnType<typeof setTimeout> | null;
+  graceExpiresAtMs: number | null;
+  graceTimer: ReturnType<typeof setTimeout> | null;
+  preTakeoverViewport: Viewport | null;
+  dispatcher: RemoteInputDispatcher | null;
+  // Separate continuous (drop-oldest 120 Hz) vs discrete (guaranteed-order FIFO) input buckets
+  pendingContinuous: RemoteMouseEvent | null;
+  continuousTimer: ReturnType<typeof setTimeout> | null;
+  lastContinuousDispatchedMs: number;
+  discreteQueue: Array<() => Promise<void>>;
+  discreteDraining: boolean;
+}
+
+/**
+ * Coordinates Owner Plane remote interactive takeover leases, reconnect grace,
+ * fail-closed disconnect pause handoff, and dual-bucket CDP remote input routing.
+ *
+ * Security & race invariants:
+ * - Synchronously reserves `status = 'acquiring'` BEFORE awaiting `lock.acquireHumanTakeover({ timeoutMs: 5000 })`,
+ *   eliminating concurrent `takeover.acquire` TOCTOU races.
+ * - Rejects immediately with `409 keeper_fill_active` during non-preemptible Keeper secret injection.
+ * - Supports `force: true` transfer during `active` or `grace_disconnected` without any fail-open gap.
+ * - On holder WS disconnect while `active`, enters 45s `grace_disconnected`; matching `takeoverId` reconnect
+ *   rotates `leaseId` and cancels grace timer; expiry executes full teardown (`releaseAllHeld`, viewport restore,
+ *   clipboard clear, `bumpAriaEpoch`, atomic `lock.releaseHumanTakeover({ pause: true })`) and parks the session
+ *   fail-closed in `paused` (`pauseReason: 'takeover_disconnect_grace_expired'`) keeping `browser_ask_human` waiters parked.
+ * - Separates continuous (`mouseMoved`/`mouseWheel`, drop-oldest 120 Hz) from discrete (`mousePressed`/`mouseReleased`/
+ *   `keyDown`/`keyUp`/`insertText`/`navigate`/`viewport`/`selectChoose`, guaranteed FIFO order) input buckets.
+ */
+export class OwnerTakeoverManager {
+  private readonly sessionManager: SessionManager;
+  private readonly screencastManager?: ScreencastManager;
+  private readonly leaseDurationMs: number;
+  private readonly disconnectGraceMs: number;
+  private readonly acquireTimeoutMs: number;
+  private readonly continuousInputIntervalMs: number;
+  private readonly onClearClipboardIfTainted?: (sessionId: SessionId) => void | Promise<void>;
+  private readonly onTakeoverState?: (state: TakeoverStatePayload) => void;
+  private readonly onTakeoverRevoked?: (
+    targetClientId: string | null,
+    payload: TakeoverRevokedPayload,
+  ) => void;
+  private readonly onSelectOpened?: (
+    targetClientId: string,
+    payload: TakeoverSelectOpenedPayload,
+  ) => void;
+  private readonly now: () => number;
+
+  private readonly records = new Map<SessionId, SessionTakeoverRecord>();
+
+  constructor(options: OwnerTakeoverManagerOptions) {
+    this.sessionManager = options.sessionManager;
+    this.screencastManager = options.screencastManager;
+    this.leaseDurationMs = options.leaseDurationMs ?? DEFAULT_TAKEOVER_LEASE_MS;
+    this.disconnectGraceMs = options.disconnectGraceMs ?? DEFAULT_TAKEOVER_GRACE_MS;
+    this.acquireTimeoutMs = options.acquireTimeoutMs ?? DEFAULT_TAKEOVER_ACQUIRE_TIMEOUT_MS;
+    this.continuousInputIntervalMs =
+      options.continuousInputIntervalMs ?? CONTINUOUS_INPUT_MIN_INTERVAL_MS;
+    this.onClearClipboardIfTainted = options.onClearClipboardIfTainted;
+    this.onTakeoverState = options.onTakeoverState;
+    this.onTakeoverRevoked = options.onTakeoverRevoked;
+    this.onSelectOpened = options.onSelectOpened;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  public getTakeoverState(sessionId: SessionId): TakeoverStatePayload {
+    const rec = this.records.get(sessionId);
+    const managed = this.sessionManager.getSession(sessionId);
+    if (!rec) {
+      return {
+        sessionId,
+        status: 'idle',
+        holderClientId: null,
+        holderClientName: null,
+        leaseId: null,
+        controlEpoch: managed?.lock.getControlEpoch() ?? 0,
+        leaseExpiresAt: null,
+        graceExpiresAt: null,
+      };
+    }
+    return this.toStatePayload(rec);
+  }
+
+  public getActiveHolderClientId(sessionId: SessionId): string | null {
+    const rec = this.records.get(sessionId);
+    if (!rec || rec.status !== 'active') {
+      return null;
+    }
+    return rec.holderClientId;
+  }
+
+  public async acquire(params: TakeoverAcquireParams): Promise<TakeoverAcquiredResult> {
+    if (
+      typeof params.takeoverId !== 'string' ||
+      params.takeoverId.length < MIN_TAKEOVER_ID_LENGTH ||
+      params.takeoverId.length > 128
+    ) {
+      throw new OwnerPlaneError(
+        'invalid_input',
+        `takeoverId must be at least ${MIN_TAKEOVER_ID_LENGTH} characters (128-bit entropy)`,
+      );
+    }
+
+    const managed = this.requireActiveSession(params.sessionId);
+
+    if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+      throw new OwnerPlaneError(
+        'keeper_fill_active',
+        `Cannot acquire takeover on session '${params.sessionId}' while keeper_fill is active`,
+      );
+    }
+
+    const rec = this.getOrCreateRecord(params.sessionId);
+
+    // 1. Reconnect during 45s disconnect grace with matching high-entropy takeoverId
+    if (rec.status === 'grace_disconnected' && rec.takeoverId === params.takeoverId) {
+      this.clearGraceTimer(rec);
+      const nextLeaseId = this.generateLeaseId();
+      rec.status = 'active';
+      rec.holderClientId = params.clientId;
+      rec.holderClientName = params.clientName;
+      rec.leaseId = nextLeaseId;
+      this.armLeaseTimer(rec);
+      this.broadcastState(rec);
+
+      return {
+        sessionId: params.sessionId,
+        leaseId: nextLeaseId,
+        controlEpoch: rec.controlEpoch,
+        leaseExpiresAt: new Date(rec.leaseExpiresAtMs!).toISOString(),
+        viewport: { ...managed.viewport },
+      };
+    }
+
+    // 2. Concurrent acquire while another acquire or release teardown is in progress -> reject TOCTOU
+    if (rec.status === 'acquiring' || rec.status === 'releasing') {
+      throw new OwnerPlaneError(
+        'takeover_already_held',
+        rec.status === 'releasing'
+          ? `Session '${params.sessionId}' takeover release is in progress`
+          : `Session '${params.sessionId}' takeover acquisition is already in progress`,
+        { retryable: true },
+      );
+    }
+
+    // 3. Currently held (`active` or `grace_disconnected` by different holder/takeoverId)
+    if (rec.status === 'active' || rec.status === 'grace_disconnected') {
+      if (params.force !== true) {
+        throw new OwnerPlaneError(
+          'takeover_already_held',
+          `Session '${params.sessionId}' takeover is already held by another owner`,
+          {
+            details: {
+              holderClientId: rec.holderClientId,
+              status: rec.status,
+            },
+          },
+        );
+      }
+
+      // Forced transfer: cancel timers, release previous held keys/buttons, bump controlEpoch
+      // atomically without ANY fail-open window (`releaseHumanTakeover({ pause: true })` -> `acquireHumanTakeover`).
+      const prevClientId = rec.holderClientId;
+      const prevLeaseId = rec.leaseId;
+      const prevDispatcher = rec.dispatcher;
+
+      this.clearTimers(rec);
+      this.clearInputBuckets(rec);
+      rec.status = 'acquiring';
+
+      try {
+        if (prevDispatcher) {
+          await prevDispatcher.releaseAllHeld();
+        }
+        await managed.lock.releaseHumanTakeover({ pause: true });
+        const nextEpoch = await managed.lock.acquireHumanTakeover({
+          timeoutMs: this.acquireTimeoutMs,
+        });
+
+        const nextLeaseId = this.generateLeaseId();
+        rec.status = 'active';
+        rec.holderClientId = params.clientId;
+        rec.holderClientName = params.clientName;
+        rec.takeoverId = params.takeoverId;
+        rec.leaseId = nextLeaseId;
+        rec.controlEpoch = nextEpoch;
+        rec.dispatcher = new RemoteInputDispatcher({
+          cdp: managed.cdp,
+          redactor: managed.redactor,
+        });
+        this.armLeaseTimer(rec);
+
+        managed.state = 'human_control';
+        managed.pauseReason = null;
+        managed.needsHumanReason = null;
+        managed.needsHumanMessage = null;
+        managed.updatedAt = new Date(this.now()).toISOString();
+
+        if (prevLeaseId) {
+          this.onTakeoverRevoked?.(prevClientId, {
+            sessionId: params.sessionId,
+            leaseId: prevLeaseId,
+            reason: 'forced_transfer',
+            newHolderClientId: params.clientId,
+          });
+        }
+        this.broadcastState(rec);
+        this.sessionManager.notifySessionUpdated(params.sessionId);
+        this.sessionManager.emitSessionActivity(
+          params.sessionId,
+          'human_takeover',
+          `Owner ${params.clientName} force-transferred takeover of ${params.sessionId}`,
+        );
+
+        return {
+          sessionId: params.sessionId,
+          leaseId: nextLeaseId,
+          controlEpoch: nextEpoch,
+          leaseExpiresAt: new Date(rec.leaseExpiresAtMs!).toISOString(),
+          viewport: { ...managed.viewport },
+        };
+      } catch (err) {
+        rec.status = 'idle';
+        rec.holderClientId = null;
+        rec.holderClientName = null;
+        rec.leaseId = null;
+        rec.takeoverId = null;
+        rec.dispatcher = null;
+        throw this.normalizeLockError(err);
+      }
+    }
+
+    // 4. Fresh acquisition from `idle`: reserve `acquiring` SYNCHRONOUSLY before any await!
+    rec.status = 'acquiring';
+    rec.holderClientId = params.clientId;
+    rec.holderClientName = params.clientName;
+    rec.takeoverId = params.takeoverId;
+
+    let controlEpoch: number;
+    try {
+      controlEpoch = await managed.lock.acquireHumanTakeover({
+        timeoutMs: this.acquireTimeoutMs,
+      });
+    } catch (err) {
+      rec.status = 'idle';
+      rec.holderClientId = null;
+      rec.holderClientName = null;
+      rec.takeoverId = null;
+      throw this.normalizeLockError(err);
+    }
+
+    // Check if session closed while awaiting lock drain.
+    if (!this.sessionManager.getSession(params.sessionId)) {
+      rec.status = 'idle';
+      rec.holderClientId = null;
+      rec.holderClientName = null;
+      rec.takeoverId = null;
+      throw new OwnerPlaneError('session_closed', `Session '${params.sessionId}' closed during takeover`);
+    }
+
+    const leaseId = this.generateLeaseId();
+    rec.status = 'active';
+    rec.leaseId = leaseId;
+    rec.controlEpoch = controlEpoch;
+    rec.preTakeoverViewport = { ...managed.viewport };
+    rec.dispatcher = new RemoteInputDispatcher({
+      cdp: managed.cdp,
+      redactor: managed.redactor,
+    });
+    this.armLeaseTimer(rec);
+
+    managed.state = 'human_control';
+    managed.pauseReason = null;
+    managed.needsHumanReason = null;
+    managed.needsHumanMessage = null;
+    managed.updatedAt = new Date(this.now()).toISOString();
+
+    this.broadcastState(rec);
+    this.sessionManager.notifySessionUpdated(params.sessionId);
+    this.sessionManager.emitSessionActivity(
+      params.sessionId,
+      'human_takeover',
+      `Owner ${params.clientName} took control of ${params.sessionId}`,
+    );
+
+    return {
+      sessionId: params.sessionId,
+      leaseId,
+      controlEpoch,
+      leaseExpiresAt: new Date(rec.leaseExpiresAtMs!).toISOString(),
+      viewport: { ...managed.viewport },
+    };
+  }
+
+  public heartbeat(
+    sessionId: SessionId,
+    clientId: string,
+    leaseId: string,
+  ): { leaseExpiresAt: string; controlEpoch: number } {
+    const rec = this.records.get(sessionId);
+    if (
+      !rec ||
+      rec.status !== 'active' ||
+      rec.holderClientId !== clientId ||
+      rec.leaseId !== leaseId
+    ) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Invalid or expired takeover lease for session '${sessionId}'`,
+      );
+    }
+    this.armLeaseTimer(rec);
+    return {
+      leaseExpiresAt: new Date(rec.leaseExpiresAtMs!).toISOString(),
+      controlEpoch: rec.controlEpoch,
+    };
+  }
+
+  public async release(params: TakeoverReleaseParams): Promise<TakeoverReleasedResult> {
+    const rec = this.records.get(params.sessionId);
+    if (
+      !rec ||
+      (rec.status !== 'active' && rec.status !== 'grace_disconnected') ||
+      rec.holderClientId !== params.clientId ||
+      rec.leaseId !== params.leaseId
+    ) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Client does not hold active takeover lease '${params.leaseId}' for session '${params.sessionId}'`,
+      );
+    }
+
+    const managed = this.sessionManager.getSession(params.sessionId);
+    const dispatcher = rec.dispatcher;
+    const preViewport = rec.preTakeoverViewport;
+    const shouldPause = params.pause === true;
+
+    this.clearTimers(rec);
+    this.clearInputBuckets(rec);
+    rec.status = 'releasing';
+    rec.holderClientId = null;
+    rec.holderClientName = null;
+    rec.takeoverId = null;
+    rec.leaseId = null;
+    rec.dispatcher = null;
+    rec.preTakeoverViewport = null;
+
+    let nextEpoch = rec.controlEpoch;
+    let scrubbedNote: string | null = null;
+    let releasedManaged = false;
+
+    try {
+      if (dispatcher) {
+        await dispatcher.releaseAllHeld();
+      }
+
+      if (managed) {
+        scrubbedNote =
+          params.humanNote !== undefined && params.humanNote.trim().length > 0
+            ? managed.redactor.scrubText(params.humanNote.trim()).slice(0, MAX_HUMAN_NOTE_LENGTH)
+            : null;
+
+        if (params.keepViewport !== true && preViewport) {
+          this.sessionManager.resizeSession(params.sessionId, preViewport);
+        }
+
+        if (managed.redactor.isSessionTainted() && this.onClearClipboardIfTainted) {
+          await Promise.resolve(this.onClearClipboardIfTainted(params.sessionId)).catch(
+            () => undefined,
+          );
+        }
+
+        this.sessionManager.bumpAriaEpoch(params.sessionId);
+
+        nextEpoch = await managed.lock.releaseHumanTakeover({ pause: shouldPause });
+        rec.controlEpoch = nextEpoch;
+
+        if (shouldPause) {
+          managed.state = 'paused';
+          managed.pauseReason = 'owner_paused';
+          managed.updatedAt = new Date(this.now()).toISOString();
+        } else {
+          managed.state = 'idle';
+          managed.pauseReason = null;
+          managed.needsHumanReason = null;
+          managed.needsHumanMessage = null;
+          managed.updatedAt = new Date(this.now()).toISOString();
+        }
+        releasedManaged = true;
+      }
+    } finally {
+      rec.status = 'idle';
+    }
+
+    if (!releasedManaged) {
+      this.broadcastState(rec);
+      return {
+        sessionId: params.sessionId,
+        leaseId: params.leaseId,
+        controlEpoch: nextEpoch,
+      };
+    }
+
+    if (shouldPause) {
+      // Deliberately DO NOT resolve browser_ask_human waiters — they stay parked until resume!
+      this.broadcastState(rec);
+      this.sessionManager.notifySessionUpdated(params.sessionId);
+      this.sessionManager.emitSessionActivity(
+        params.sessionId,
+        'session_paused',
+        scrubbedNote
+          ? `Owner paused session ${params.sessionId} on takeover release: ${scrubbedNote}`
+          : `Owner paused session ${params.sessionId} on takeover release`,
+        { reason: 'owner_paused' },
+      );
+    } else {
+      this.sessionManager.resolveHumanWaiters(params.sessionId, true, scrubbedNote);
+      this.broadcastState(rec);
+      this.sessionManager.notifySessionUpdated(params.sessionId);
+      this.sessionManager.emitSessionActivity(
+        params.sessionId,
+        'human_handback',
+        scrubbedNote
+          ? `Owner handed control back for ${params.sessionId}: ${scrubbedNote}`
+          : `Owner handed control back for ${params.sessionId}`,
+      );
+    }
+
+    // Emit immediate post-handback frame so grid wall reflects final human state instantaneously.
+    await this.screencastManager?.captureImmediateFrame(params.sessionId);
+
+    return {
+      sessionId: params.sessionId,
+      leaseId: params.leaseId,
+      controlEpoch: nextEpoch,
+    };
+  }
+
+  /**
+   * Called by `OwnerWsHub` when an owner WebSocket disconnects.
+   * Any session actively held by `clientId` enters 45s `grace_disconnected`.
+   */
+  public handleClientDisconnect(clientId: string): void {
+    for (const rec of this.records.values()) {
+      if (rec.status === 'active' && rec.holderClientId === clientId) {
+        this.clearLeaseTimer(rec);
+        this.clearInputBuckets(rec);
+        rec.status = 'grace_disconnected';
+        this.armGraceTimer(rec);
+        this.broadcastState(rec);
+      }
+    }
+  }
+
+  /**
+   * Called when a browser session closes externally.
+   */
+  public handleSessionClosed(sessionId: SessionId): void {
+    const rec = this.records.get(sessionId);
+    if (!rec) {
+      return;
+    }
+    const prevHolder = rec.holderClientId;
+    const prevLeaseId = rec.leaseId;
+    this.clearTimers(rec);
+    this.clearInputBuckets(rec);
+    this.records.delete(sessionId);
+
+    if (prevLeaseId) {
+      this.onTakeoverRevoked?.(prevHolder, {
+        sessionId,
+        leaseId: prevLeaseId,
+        reason: 'session_closed',
+      });
+    }
+  }
+
+  /**
+   * Routes a validated remote input event into either the continuous drop-oldest 120 Hz
+   * bucket (`mouseMoved`/`mouseWheel`) or the discrete guaranteed-order FIFO bucket.
+   */
+  public handleInput(params: {
+    sessionId: SessionId;
+    clientId: string;
+    leaseId: string;
+    controlEpoch: number;
+    event: RemoteInputEvent;
+  }): void {
+    const rec = this.records.get(params.sessionId);
+    if (
+      !rec ||
+      rec.status !== 'active' ||
+      rec.holderClientId !== params.clientId ||
+      rec.leaseId !== params.leaseId ||
+      rec.controlEpoch !== params.controlEpoch
+    ) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Rejected remote input for session '${params.sessionId}': leaseId or controlEpoch mismatch`,
+      );
+    }
+
+    const managed = this.requireActiveSession(params.sessionId);
+    const dispatcher = rec.dispatcher;
+    if (!dispatcher) {
+      throw new OwnerPlaneError('internal_error', 'Takeover dispatcher unavailable');
+    }
+
+    const event = params.event;
+
+    // Continuous bucket: mouseMoved / mouseWheel (drop-oldest, 120 Hz paced)
+    if (
+      event.kind === 'mouse' &&
+      (event.action === 'mouseMoved' || event.action === 'mouseWheel')
+    ) {
+      rec.pendingContinuous = event;
+      this.scheduleContinuousFlush(rec, managed, dispatcher);
+      return;
+    }
+
+    // Discrete bucket: guaranteed-order FIFO (never dropped by rapid mouse moves!)
+    this.enqueueDiscrete(rec, async () => {
+      if (rec.status !== 'active' || rec.leaseId !== params.leaseId) {
+        return;
+      }
+
+      switch (event.kind) {
+        case 'mouse': {
+          const result = await dispatcher.dispatchMouse(event, managed.viewport);
+          if (result.selectOpened && rec.holderClientId) {
+            this.onSelectOpened?.(rec.holderClientId, {
+              sessionId: params.sessionId,
+              rect: result.selectOpened.rect,
+              options: result.selectOpened.options,
+              selectedValues: result.selectOpened.selectedValues,
+              multiple: result.selectOpened.multiple,
+            });
+          }
+          break;
+        }
+        case 'key': {
+          await dispatcher.dispatchKey(event);
+          break;
+        }
+        case 'insertText': {
+          await dispatcher.dispatchInsertText(event.text);
+          break;
+        }
+        case 'selectChoose': {
+          const activeBackendId = dispatcher.getActiveSelectBackendNodeId();
+          if (activeBackendId !== null) {
+            await dispatcher.chooseSelectValues(activeBackendId, event.values);
+          }
+          break;
+        }
+        case 'viewport': {
+          this.sessionManager.resizeSession(params.sessionId, {
+            width: event.width,
+            height: event.height,
+          });
+          break;
+        }
+        case 'navigate': {
+          const wc = managed.window.webContents;
+          if (wc.isDestroyed()) {
+            return;
+          }
+          if (event.action === 'back') {
+            if (!wc.canGoBack || wc.canGoBack()) {
+              wc.goBack?.();
+            }
+          } else if (event.action === 'forward') {
+            if (!wc.canGoForward || wc.canGoForward()) {
+              wc.goForward?.();
+            }
+          } else if (event.action === 'reload') {
+            wc.reload?.();
+          } else if (event.action === 'goto') {
+            const validatedUrl = AllowedNavigationUrlSchema.parse(event.url);
+            await wc.loadURL(validatedUrl).catch(() => undefined);
+          }
+          break;
+        }
+      }
+    });
+  }
+
+  public dispose(): void {
+    for (const rec of this.records.values()) {
+      this.clearTimers(rec);
+      this.clearInputBuckets(rec);
+    }
+    this.records.clear();
+  }
+
+  private scheduleContinuousFlush(
+    rec: SessionTakeoverRecord,
+    managed: ManagedAgentSession,
+    dispatcher: RemoteInputDispatcher,
+  ): void {
+    if (rec.continuousTimer !== null) {
+      return;
+    }
+    const elapsed = this.now() - rec.lastContinuousDispatchedMs;
+    const delay = Math.max(0, this.continuousInputIntervalMs - elapsed);
+
+    const flush = (): void => {
+      rec.continuousTimer = null;
+      const next = rec.pendingContinuous;
+      rec.pendingContinuous = null;
+      if (!next || rec.status !== 'active') {
+        return;
+      }
+      rec.lastContinuousDispatchedMs = this.now();
+      void dispatcher.dispatchMouse(next, managed.viewport).catch(() => undefined);
+    };
+
+    if (delay === 0) {
+      flush();
+    } else {
+      rec.continuousTimer = setTimeout(flush, delay);
+    }
+  }
+
+  private enqueueDiscrete(rec: SessionTakeoverRecord, task: () => Promise<void>): void {
+    rec.discreteQueue.push(task);
+    if (rec.discreteDraining) {
+      return;
+    }
+    rec.discreteDraining = true;
+    void (async () => {
+      try {
+        while (rec.discreteQueue.length > 0) {
+          const next = rec.discreteQueue.shift();
+          if (!next) continue;
+          try {
+            await next();
+          } catch {
+            // Isolate individual input dispatch errors so subsequent discrete inputs still execute.
+          }
+        }
+      } finally {
+        rec.discreteDraining = false;
+      }
+    })();
+  }
+
+  private async handleFailClosedExpiry(
+    rec: SessionTakeoverRecord,
+    reason: 'grace_expired' | 'lease_expired',
+  ): Promise<void> {
+    if (rec.status !== 'grace_disconnected' && rec.status !== 'active') {
+      return;
+    }
+
+    const sessionId = rec.sessionId;
+    const prevClientId = rec.holderClientId;
+    const prevLeaseId = rec.leaseId;
+    const dispatcher = rec.dispatcher;
+    const preViewport = rec.preTakeoverViewport;
+
+    this.clearTimers(rec);
+    this.clearInputBuckets(rec);
+    rec.status = 'releasing';
+    rec.holderClientId = null;
+    rec.holderClientName = null;
+    rec.takeoverId = null;
+    rec.leaseId = null;
+    rec.dispatcher = null;
+    rec.preTakeoverViewport = null;
+
+    let pauseReason: string | null = null;
+    try {
+      if (dispatcher) {
+        await dispatcher.releaseAllHeld();
+      }
+
+      const managed = this.sessionManager.getSession(sessionId);
+      if (managed) {
+        if (preViewport) {
+          this.sessionManager.resizeSession(sessionId, preViewport);
+        }
+
+        if (managed.redactor.isSessionTainted() && this.onClearClipboardIfTainted) {
+          await Promise.resolve(this.onClearClipboardIfTainted(sessionId)).catch(() => undefined);
+        }
+
+        this.sessionManager.bumpAriaEpoch(sessionId);
+
+        // Atomic fail-closed handoff: clears humanControl AND sets paused=true in the SAME synchronous turn!
+        const nextEpoch = await managed.lock.releaseHumanTakeover({ pause: true });
+        rec.controlEpoch = nextEpoch;
+
+        pauseReason =
+          reason === 'grace_expired'
+            ? 'takeover_disconnect_grace_expired'
+            : 'takeover_lease_expired';
+        managed.state = 'paused';
+        managed.pauseReason = pauseReason;
+        managed.updatedAt = new Date(this.now()).toISOString();
+      }
+    } finally {
+      rec.status = 'idle';
+    }
+
+    if (pauseReason !== null) {
+      // Deliberately DO NOT resolve browser_ask_human waiters — they stay parked until resume/release!
+      this.sessionManager.emitSessionActivity(
+        sessionId,
+        'session_paused',
+        `Session ${sessionId} paused fail-closed (${pauseReason})`,
+        { reason: pauseReason },
+      );
+      this.sessionManager.notifySessionUpdated(sessionId);
+    }
+
+    if (prevLeaseId) {
+      this.onTakeoverRevoked?.(prevClientId, {
+        sessionId,
+        leaseId: prevLeaseId,
+        reason,
+      });
+    }
+    this.broadcastState(rec);
+  }
+
+  private armLeaseTimer(rec: SessionTakeoverRecord): void {
+    this.clearLeaseTimer(rec);
+    rec.leaseExpiresAtMs = this.now() + this.leaseDurationMs;
+    rec.leaseTimer = setTimeout(() => {
+      rec.leaseTimer = null;
+      void this.handleFailClosedExpiry(rec, 'lease_expired');
+    }, this.leaseDurationMs);
+  }
+
+  private armGraceTimer(rec: SessionTakeoverRecord): void {
+    this.clearGraceTimer(rec);
+    rec.graceExpiresAtMs = this.now() + this.disconnectGraceMs;
+    rec.graceTimer = setTimeout(() => {
+      rec.graceTimer = null;
+      void this.handleFailClosedExpiry(rec, 'grace_expired');
+    }, this.disconnectGraceMs);
+  }
+
+  private clearLeaseTimer(rec: SessionTakeoverRecord): void {
+    if (rec.leaseTimer !== null) {
+      clearTimeout(rec.leaseTimer);
+      rec.leaseTimer = null;
+    }
+    rec.leaseExpiresAtMs = null;
+  }
+
+  private clearGraceTimer(rec: SessionTakeoverRecord): void {
+    if (rec.graceTimer !== null) {
+      clearTimeout(rec.graceTimer);
+      rec.graceTimer = null;
+    }
+    rec.graceExpiresAtMs = null;
+  }
+
+  private clearTimers(rec: SessionTakeoverRecord): void {
+    this.clearLeaseTimer(rec);
+    this.clearGraceTimer(rec);
+  }
+
+  private clearInputBuckets(rec: SessionTakeoverRecord): void {
+    rec.pendingContinuous = null;
+    if (rec.continuousTimer !== null) {
+      clearTimeout(rec.continuousTimer);
+      rec.continuousTimer = null;
+    }
+    rec.discreteQueue.length = 0;
+  }
+
+  private getOrCreateRecord(sessionId: SessionId): SessionTakeoverRecord {
+    let rec = this.records.get(sessionId);
+    if (!rec) {
+      rec = {
+        sessionId,
+        status: 'idle',
+        holderClientId: null,
+        holderClientName: null,
+        takeoverId: null,
+        leaseId: null,
+        controlEpoch: this.sessionManager.getSession(sessionId)?.lock.getControlEpoch() ?? 0,
+        leaseExpiresAtMs: null,
+        leaseTimer: null,
+        graceExpiresAtMs: null,
+        graceTimer: null,
+        preTakeoverViewport: null,
+        dispatcher: null,
+        pendingContinuous: null,
+        continuousTimer: null,
+        lastContinuousDispatchedMs: 0,
+        discreteQueue: [],
+        discreteDraining: false,
+      };
+      this.records.set(sessionId, rec);
+    }
+    return rec;
+  }
+
+  private requireActiveSession(sessionId: SessionId): ManagedAgentSession {
+    const managed = this.sessionManager.getSession(sessionId);
+    if (!managed) {
+      throw new OwnerPlaneError('session_not_found', `Session '${sessionId}' not found`);
+    }
+    return managed;
+  }
+
+  private generateLeaseId(): string {
+    return `lease_${crypto.randomBytes(16).toString('hex')}`;
+  }
+
+  private toStatePayload(rec: SessionTakeoverRecord): TakeoverStatePayload {
+    return {
+      sessionId: rec.sessionId,
+      status: rec.status === 'releasing' ? 'idle' : rec.status,
+      holderClientId: rec.holderClientId,
+      holderClientName: rec.holderClientName,
+      leaseId: rec.leaseId,
+      controlEpoch: rec.controlEpoch,
+      leaseExpiresAt:
+        rec.leaseExpiresAtMs !== null ? new Date(rec.leaseExpiresAtMs).toISOString() : null,
+      graceExpiresAt:
+        rec.graceExpiresAtMs !== null ? new Date(rec.graceExpiresAtMs).toISOString() : null,
+    };
+  }
+
+  private broadcastState(rec: SessionTakeoverRecord): void {
+    this.onTakeoverState?.(this.toStatePayload(rec));
+  }
+
+  private normalizeLockError(err: unknown): OwnerPlaneError {
+    if (err instanceof OwnerPlaneError) {
+      return err;
+    }
+    if (err instanceof SessionLockError) {
+      if (err.code === 'keeper_fill_active') {
+        return new OwnerPlaneError('keeper_fill_active', err.message, { retryable: true });
+      }
+      if (err.code === 'human_control_active') {
+        return new OwnerPlaneError('human_control_active', err.message, { retryable: true });
+      }
+      return new OwnerPlaneError('internal_error', err.message, { retryable: err.retryable });
+    }
+    return new OwnerPlaneError('internal_error', err instanceof Error ? err.message : String(err));
+  }
+}
