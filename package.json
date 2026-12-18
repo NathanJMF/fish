@@ -1,7 +1,7 @@
 {
   "name": "fish",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Headless Keeper-native agent browser runtime, CLI, MCP server, and network adblocker",
   "engines": {
     "node": ">=20.0.0"

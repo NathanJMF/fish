@@ -2,7 +2,7 @@
 # Update sha256sums from the release SHA256SUMS.txt before building with makepkg.
 
 pkgname=fish-runtime-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Headless Keeper-native agent browser runtime"
 arch=('x86_64')

@@ -1,8 +1,8 @@
 {
   "$comment": "Canonical @fish/protocol v1 contract vectors shared by Fish and Fishtank CI.",
-  "protocolVersion": "0.3.0",
+  "protocolVersion": "0.3.1",
   "ownerProtocolMajor": 1,
-  "ownerProtocolMinor": 1,
+  "ownerProtocolMinor": 2,
   "binaryFrames": {
     "valid": [
       {
@@ -744,6 +744,41 @@
           "sanList": ["192.168.10.1"],
           "requestedAt": "2026-12-18T00:05:12.000Z"
         }
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_multitab_03",
+        "tabId": "tab_primary_01",
+        "x": 320.5,
+        "y": 180.25,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "box": { "x": 260, "y": 160, "width": 121, "height": 40.5 },
+        "ts": 1734480005000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_multitab_03",
+        "tabId": "tab_primary_01",
+        "x": 440,
+        "y": 290,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "fill_secret",
+        "box": { "x": 320, "y": 274, "width": 240, "height": 32 },
+        "ts": 1734480005250
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_multitab_03",
+        "tabId": "tab_primary_01",
+        "x": 640,
+        "y": 360,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "scroll",
+        "ts": 1734480005500
       }
     ],
     "forwardCompatUnknownType": {
@@ -1130,5 +1165,206 @@
         {}
       ]
     }
+  },
+  "agentPointerEvents": {
+    "valid": [
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 0,
+        "y": 0,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "move",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 640,
+        "y": 360,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "box": { "x": 600, "y": 340, "width": 80, "height": 40 },
+        "ts": 1734480000100
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 1280,
+        "y": 720,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "dblclick",
+        "ts": 1734480000200
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 200,
+        "y": 150,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "hover",
+        "box": { "x": 160, "y": 130, "width": 80, "height": 40 },
+        "ts": 1734480000300
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 250,
+        "y": 220,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "fill",
+        "box": { "x": 150, "y": 204, "width": 200, "height": 32 },
+        "ts": 1734480000400
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 250,
+        "y": 260,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "fill_secret",
+        "box": { "x": 150, "y": 244, "width": 200, "height": 32 },
+        "ts": 1734480000500
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 250,
+        "y": 300,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "type",
+        "box": { "x": 150, "y": 284, "width": 200, "height": 32 },
+        "ts": 1734480000600
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 250,
+        "y": 340,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "select",
+        "box": { "x": 150, "y": 324, "width": 200, "height": 32 },
+        "ts": 1734480000700
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 640,
+        "y": 360,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "scroll",
+        "ts": 1734480000800
+      }
+    ],
+    "invalid": [
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": -1,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 1281,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 0,
+        "viewportHeight": 720,
+        "action": "click",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "bad_tab",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "drag",
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "box": { "x": 1200, "y": 100, "width": 200, "height": 30 },
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "box": { "x": 10, "y": 10, "width": 0, "height": 20 },
+        "ts": 1734480000000
+      },
+      {
+        "type": "agent.pointer",
+        "sessionId": "sess_01",
+        "tabId": "tab_main_01",
+        "x": 100,
+        "y": 100,
+        "viewportWidth": 1280,
+        "viewportHeight": 720,
+        "action": "click",
+        "ts": -5
+      }
+    ]
   }
 }

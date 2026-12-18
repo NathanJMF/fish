@@ -7,7 +7,11 @@ import {
   WaitConditionSchema,
   WaitUntilSchema,
   isAllowedNavigationUrl,
+  normalizeAgentPointer,
   type ActionDelta,
+  type AgentPointerAction,
+  type AgentPointerBox,
+  type AgentPointerPayload,
   type BrowserEvaluateResponse,
   type BrowserHandleDialogResponse,
   type BrowserNavigateResponse,
@@ -21,6 +25,7 @@ import {
   type RedactorGuard,
   type SessionLock,
   type SessionState,
+  type TabId,
 } from '@fish/protocol';
 
 export type DialogType = z.infer<typeof DialogTypeSchema>;
@@ -94,6 +99,35 @@ export interface ClickInput {
   includeSnapshot?: boolean;
 }
 
+export interface ClickAtInput {
+  x: number;
+  y: number;
+  button?: 'left' | 'middle' | 'right';
+  clickCount?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface HoverInput {
+  ref: string;
+  epoch?: number;
+  includeSnapshot?: boolean;
+}
+
+export interface MoveInput {
+  x: number;
+  y: number;
+  includeSnapshot?: boolean;
+}
+
+export interface ElementViewportBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+}
+
 export interface TypeInput {
   ref: string;
   text: string;
@@ -156,6 +190,7 @@ export interface UploadFileInput {
 
 export interface BrowserActionDriverOptions {
   sessionId: string;
+  tabId?: TabId;
   cdp: CdpSessionTransport;
   redactor: RedactorGuard;
   lock: SessionLock;
@@ -163,6 +198,9 @@ export interface BrowserActionDriverOptions {
   initialState?: SessionState;
   blockedUploadPatterns?: readonly RegExp[];
   maxConsoleErrors?: number;
+  getViewport?: () => { width: number; height: number };
+  onPointer?: (event: AgentPointerPayload) => void;
+  now?: () => number;
 }
 
 interface CdpBoxModelResponse {
@@ -509,14 +547,7 @@ export function assertUploadPathAllowed(
   return realPath;
 }
 
-function computeQuadBounds(quad: readonly number[]): {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  cx: number;
-  cy: number;
-} | null {
+function computeQuadBounds(quad: readonly number[]): ElementViewportBox | null {
   if (quad.length < 8) {
     return null;
   }
@@ -538,6 +569,143 @@ function computeQuadBounds(quad: readonly number[]): {
     height,
     cx: minX + width / 2,
     cy: minY + height / 2,
+  };
+}
+
+async function resolveFrameOwnerOffsetOnce(
+  cdp: CdpSessionTransport,
+  frameId: string,
+): Promise<{ found: true; offsetX: number; offsetY: number } | { found: false }> {
+  try {
+    const owner = await cdp.send<{ backendNodeId?: number }>('DOM.getFrameOwner', {
+      frameId,
+    });
+    const backendNodeId = owner?.backendNodeId;
+    if (typeof backendNodeId !== 'number' || !Number.isInteger(backendNodeId) || backendNodeId <= 0) {
+      return { found: false };
+    }
+    try {
+      const quadsResp = await cdp.send<CdpContentQuadsResponse>('DOM.getContentQuads', {
+        backendNodeId,
+      });
+      const firstQuad = quadsResp?.quads?.[0];
+      if (firstQuad) {
+        const bounds = computeQuadBounds(firstQuad);
+        if (bounds) {
+          return { found: true, offsetX: bounds.x, offsetY: bounds.y };
+        }
+      }
+    } catch {
+      // Fallback to DOM.getBoxModel below.
+    }
+    const boxResp = await cdp.send<CdpBoxModelResponse>('DOM.getBoxModel', {
+      backendNodeId,
+    });
+    const quad = boxResp?.model?.content ?? boxResp?.model?.border;
+    if (quad) {
+      const bounds = computeQuadBounds(quad);
+      if (bounds) {
+        return { found: true, offsetX: bounds.x, offsetY: bounds.y };
+      }
+    }
+  } catch {
+    // Best-effort when DOM.getFrameOwner is unavailable.
+  }
+  return { found: false };
+}
+
+/**
+ * Resolves the top-level viewport offset `(offsetX, offsetY)` of an OOPIF iframe,
+ * trying `frameId` first and falling back to `fallbackTargetId` only if `DOM.getFrameOwner`
+ * fails or returns no positive `backendNodeId`.
+ */
+export async function resolveIframeViewportOffset(
+  cdp: CdpSessionTransport,
+  frameId?: string,
+  fallbackTargetId?: string,
+): Promise<{ offsetX: number; offsetY: number }> {
+  if (frameId) {
+    const primary = await resolveFrameOwnerOffsetOnce(cdp, frameId);
+    if (primary.found) {
+      return { offsetX: primary.offsetX, offsetY: primary.offsetY };
+    }
+  }
+  if (fallbackTargetId && fallbackTargetId !== frameId) {
+    const fallback = await resolveFrameOwnerOffsetOnce(cdp, fallbackTargetId);
+    if (fallback.found) {
+      return { offsetX: fallback.offsetX, offsetY: fallback.offsetY };
+    }
+  }
+  return { offsetX: 0, offsetY: 0 };
+}
+
+async function getElementBoxViaCdp(
+  cdp: CdpSessionTransport,
+  backendNodeId: number,
+  cdpSessionId?: string,
+): Promise<ElementViewportBox | null> {
+  try {
+    const boxResp = await cdp.send<CdpBoxModelResponse>(
+      'DOM.getBoxModel',
+      { backendNodeId },
+      cdpSessionId,
+    );
+    const quad = boxResp.model?.border ?? boxResp.model?.content;
+    if (quad) {
+      const bounds = computeQuadBounds(quad);
+      if (bounds) {
+        return bounds;
+      }
+    }
+  } catch {
+    // Fallback to DOM.getContentQuads below.
+  }
+
+  try {
+    const quadsResp = await cdp.send<CdpContentQuadsResponse>(
+      'DOM.getContentQuads',
+      { backendNodeId },
+      cdpSessionId,
+    );
+    const firstQuad = quadsResp.quads?.[0];
+    if (firstQuad) {
+      return computeQuadBounds(firstQuad);
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Resolves an element's top-level CSS viewport bounding box and center via browser-process CDP
+ * (`DOM.getBoxModel` / `DOM.getContentQuads`), adding OOPIF iframe offsets when `entry.cdpSessionId`
+ * is present. Zero page JS or DOM injection.
+ */
+export async function resolveElementViewportBox(
+  cdp: CdpSessionTransport,
+  snapshotEngine: AriaSnapshotEngine,
+  entry: Pick<AriaRefEntry, 'backendNodeId' | 'frameId' | 'cdpSessionId'>,
+): Promise<ElementViewportBox | null> {
+  const localBox = await getElementBoxViaCdp(cdp, entry.backendNodeId, entry.cdpSessionId);
+  if (!localBox) {
+    return null;
+  }
+  if (!entry.cdpSessionId) {
+    return localBox;
+  }
+  const fallbackTargetId = snapshotEngine
+    .getAttachedIframeTargets()
+    .find((t) => t.cdpSessionId === entry.cdpSessionId)?.targetId;
+  const offset = await resolveIframeViewportOffset(cdp, entry.frameId, fallbackTargetId);
+  return {
+    x: localBox.x + offset.offsetX,
+    y: localBox.y + offset.offsetY,
+    width: localBox.width,
+    height: localBox.height,
+    cx: localBox.cx + offset.offsetX,
+    cy: localBox.cy + offset.offsetY,
   };
 }
 
@@ -630,6 +798,7 @@ function assertNotAborted(signal: AbortSignal): void {
  */
 export class BrowserActionDriver {
   public readonly sessionId: string;
+  public readonly tabId: TabId;
   public readonly snapshotEngine: AriaSnapshotEngine;
 
   private readonly cdp: CdpSessionTransport;
@@ -637,6 +806,9 @@ export class BrowserActionDriver {
   private readonly lock: SessionLock;
   private readonly blockedUploadPatterns?: readonly RegExp[];
   private readonly maxConsoleErrors: number;
+  private readonly getViewport?: () => { width: number; height: number };
+  private readonly onPointer?: (event: AgentPointerPayload) => void;
+  private readonly now: () => number;
 
   private state: SessionState;
   private lastUrl = 'about:blank';
@@ -719,6 +891,7 @@ export class BrowserActionDriver {
 
   public constructor(options: BrowserActionDriverOptions) {
     this.sessionId = options.sessionId;
+    this.tabId = options.tabId ?? 'tab_default';
     this.cdp = options.cdp;
     this.redactor = options.redactor;
     this.lock = options.lock;
@@ -729,6 +902,9 @@ export class BrowserActionDriver {
       this.blockedUploadPatterns = options.blockedUploadPatterns;
     }
     this.maxConsoleErrors = options.maxConsoleErrors ?? 50;
+    this.getViewport = options.getViewport;
+    this.onPointer = options.onPointer;
+    this.now = options.now ?? (() => Date.now());
     this.lastObservedControlEpoch = this.lock.getControlEpoch();
 
     // Wire automatic ARIA epoch invalidation on human takeover handback / resume.
@@ -933,6 +1109,9 @@ export class BrowserActionDriver {
       }
 
       const buttonsMask = button === 'left' ? 1 : button === 'right' ? 2 : 4;
+      const pointerBox = this.onPointer
+        ? await this.toViewportElementBox(entry, box)
+        : null;
       await this.cdp.send(
         'Input.dispatchMouseEvent',
         { type: 'mouseMoved', x: box.cx, y: box.cy, button: 'none', buttons: 0 },
@@ -967,6 +1146,170 @@ export class BrowserActionDriver {
         );
       }
 
+      assertNotAborted(signal);
+      if (pointerBox) {
+        await this.emitPointer(signal, {
+          action: clickCount >= 2 ? 'dblclick' : 'click',
+          x: pointerBox.cx,
+          y: pointerBox.cy,
+          box: pointerBox,
+        });
+      }
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Clicks at explicit top-level CSS viewport coordinates `(x, y)`.
+   * Enforces right-click `context_menu` lockdown and fails closed on secret-tainted
+   * elements/redaction rectangles (main frame + OOPIF) when the session is secret-tainted.
+   */
+  public async clickAt(input: ClickAtInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) {
+      throw new BrowserEngineError('INVALID_INPUT', 'clickAt requires finite x and y coordinates');
+    }
+    const button = input.button ?? 'left';
+    const clickCount = input.clickCount ?? 1;
+    if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) {
+      throw new BrowserEngineError('INVALID_INPUT', 'clickAt clickCount must be an integer between 1 and 3');
+    }
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      if (button === 'right') {
+        this.assertGuardedAction({
+          kind: 'context_menu',
+          isHumanControl: false,
+        });
+      }
+      this.assertGuardedAction({
+        kind: 'click',
+        isHumanControl: false,
+      });
+
+      if (this.redactor.isSessionTainted()) {
+        await this.assertCoordinateClickNotTainted(input.x, input.y, signal);
+      }
+
+      const buttonsMask = button === 'left' ? 1 : button === 'right' ? 2 : 4;
+      await this.cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: input.x,
+        y: input.y,
+        button: 'none',
+        buttons: 0,
+      });
+
+      for (let i = 1; i <= clickCount; i += 1) {
+        assertNotAborted(signal);
+        await this.cdp.send('Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x: input.x,
+          y: input.y,
+          button,
+          buttons: buttonsMask,
+          clickCount: i,
+        });
+        await this.cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x: input.x,
+          y: input.y,
+          button,
+          buttons: 0,
+          clickCount: i,
+        });
+      }
+
+      assertNotAborted(signal);
+      await this.emitPointer(signal, {
+        action: clickCount >= 2 ? 'dblclick' : 'click',
+        x: input.x,
+        y: input.y,
+      });
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Hovers over an element resolved by compact ARIA ref (`@e1`, `@f1e4`).
+   */
+  public async hover(input: HoverInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      const entry = this.snapshotEngine.resolveRef(input.ref, input.epoch);
+      this.assertGuardedAction({
+        kind: 'hover',
+        backendNodeId: entry.backendNodeId,
+        ref: input.ref,
+        isHumanControl: false,
+      });
+
+      await this.scrollIntoViewSafe(entry);
+      const box = await this.getElementBox(entry);
+      if (!box) {
+        throw new BrowserEngineError(
+          'ELEMENT_NOT_FOUND',
+          `Could not resolve hoverable bounding box for ref "${input.ref}"`,
+          { ref: input.ref, backendNodeId: entry.backendNodeId },
+        );
+      }
+
+      const pointerBox = this.onPointer
+        ? await this.toViewportElementBox(entry, box)
+        : null;
+      await this.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: box.cx, y: box.cy, button: 'none', buttons: 0 },
+        entry.cdpSessionId,
+      );
+
+      assertNotAborted(signal);
+      if (pointerBox) {
+        await this.emitPointer(signal, {
+          action: 'hover',
+          x: pointerBox.cx,
+          y: pointerBox.cy,
+          box: pointerBox,
+        });
+      }
+
+      return this.buildActionDelta(input.includeSnapshot === true);
+    });
+  }
+
+  /**
+   * Moves the agent pointer to explicit CSS viewport coordinates `(x, y)`.
+   */
+  public async move(input: MoveInput): Promise<ActionDeltaWithOptionalSnapshot> {
+    if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) {
+      throw new BrowserEngineError('INVALID_INPUT', 'move requires finite x and y coordinates');
+    }
+
+    return this.lock.withExclusive(async (signal, controlEpoch) => {
+      this.syncControlEpoch(controlEpoch);
+      assertNotAborted(signal);
+
+      await this.cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: input.x,
+        y: input.y,
+        button: 'none',
+        buttons: 0,
+      });
+
+      assertNotAborted(signal);
+      await this.emitPointer(signal, {
+        action: 'move',
+        x: input.x,
+        y: input.y,
+      });
+
       return this.buildActionDelta(input.includeSnapshot === true);
     });
   }
@@ -993,6 +1336,10 @@ export class BrowserActionDriver {
         entry.cdpSessionId,
       );
 
+      const pointerBox = this.onPointer
+        ? await resolveElementViewportBox(this.cdp, this.snapshotEngine, entry)
+        : null;
+
       if (input.clear) {
         // Select-all + Backspace (never uses clipboard cut/copy).
         await this.dispatchSingleKey('a', ['Control'], entry.cdpSessionId);
@@ -1011,6 +1358,16 @@ export class BrowserActionDriver {
       if (input.submit) {
         assertNotAborted(signal);
         await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
+      }
+
+      assertNotAborted(signal);
+      if (pointerBox) {
+        await this.emitPointer(signal, {
+          action: input.clear ? 'fill' : 'type',
+          x: pointerBox.cx,
+          y: pointerBox.cy,
+          box: pointerBox,
+        });
       }
 
       return this.buildActionDelta(input.includeSnapshot === true);
@@ -1042,6 +1399,11 @@ export class BrowserActionDriver {
         entry.cdpSessionId,
       );
 
+      const pointerBox = this.onPointer
+        ? await resolveElementViewportBox(this.cdp, this.snapshotEngine, entry)
+        : null;
+
+      let selectedViaDom = false;
       if (!this.redactor.isSessionTainted()) {
         // Untainted session: select exact option values cleanly via DOM.resolveNode + callFunctionOn.
         const resolved = await this.cdp.send<{ object?: { objectId?: string } }>(
@@ -1072,14 +1434,26 @@ export class BrowserActionDriver {
             },
             entry.cdpSessionId,
           );
-          return this.buildActionDelta(input.includeSnapshot === true);
+          selectedViaDom = true;
         }
       }
 
-      // Tainted session fallback: zero JS execution — typeahead first value + Enter.
-      const firstVal = input.values[0]!;
-      await this.cdp.send('Input.insertText', { text: firstVal }, entry.cdpSessionId);
-      await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
+      if (!selectedViaDom) {
+        // Tainted session fallback: zero JS execution — typeahead first value + Enter.
+        const firstVal = input.values[0]!;
+        await this.cdp.send('Input.insertText', { text: firstVal }, entry.cdpSessionId);
+        await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
+      }
+
+      assertNotAborted(signal);
+      if (pointerBox) {
+        await this.emitPointer(signal, {
+          action: 'select',
+          x: pointerBox.cx,
+          y: pointerBox.cy,
+          box: pointerBox,
+        });
+      }
 
       return this.buildActionDelta(input.includeSnapshot === true);
     });
@@ -1152,8 +1526,19 @@ export class BrowserActionDriver {
       this.syncControlEpoch(controlEpoch);
       assertNotAborted(signal);
 
-      let wheelX = 100;
-      let wheelY = 100;
+      const knownViewport = this.getViewport?.();
+      const hasKnownViewport =
+        knownViewport !== undefined &&
+        Number.isFinite(knownViewport.width) &&
+        knownViewport.width > 0 &&
+        Number.isFinite(knownViewport.height) &&
+        knownViewport.height > 0;
+
+      let wheelX = hasKnownViewport ? knownViewport.width / 2 : 100;
+      let wheelY = hasKnownViewport ? knownViewport.height / 2 : 100;
+      let pointerX = wheelX;
+      let pointerY = wheelY;
+      let pointerBox: ElementViewportBox | null = null;
       let targetSessionId: string | undefined;
 
       if (input.ref) {
@@ -1164,6 +1549,11 @@ export class BrowserActionDriver {
         if (box) {
           wheelX = box.cx;
           wheelY = box.cy;
+          pointerBox = this.onPointer ? await this.toViewportElementBox(entry, box) : null;
+          if (pointerBox) {
+            pointerX = pointerBox.cx;
+            pointerY = pointerBox.cy;
+          }
         }
       }
 
@@ -1182,6 +1572,17 @@ export class BrowserActionDriver {
           },
           targetSessionId,
         );
+      }
+
+      assertNotAborted(signal);
+      if (this.onPointer && (direction !== undefined || pointerBox !== null)) {
+        await this.emitPointer(signal, {
+          action: 'scroll',
+          x: pointerX,
+          y: pointerY,
+          box: pointerBox,
+          viewport: hasKnownViewport ? knownViewport : null,
+        });
       }
 
       return this.buildActionDelta(input.includeSnapshot === true);
@@ -1360,19 +1761,7 @@ export class BrowserActionDriver {
       let pngBuffer: Buffer = Buffer.from(captureResp.data, 'base64');
 
       // Resolve any attached OOPIF iframe viewport offsets once for both redaction masks and SoM boxes.
-      const attachedIframes = this.snapshotEngine.getAttachedIframeTargets();
-      const oopifSessions: OopifRedactionSessionArg[] = [];
-      const oopifOffsetBySession = new Map<string, { offsetX: number; offsetY: number }>();
-      for (const iframeTarget of attachedIframes) {
-        const offset = await this.safeGetIframeOffset(iframeTarget.targetId);
-        oopifOffsetBySession.set(iframeTarget.cdpSessionId, offset);
-        oopifSessions.push({
-          cdpSessionId: iframeTarget.cdpSessionId,
-          frameId: iframeTarget.targetId,
-          offsetX: offset.offsetX,
-          offsetY: offset.offsetY,
-        });
-      }
+      const { oopifSessions, oopifOffsetBySession } = await this.buildOopifRedactionSessions();
 
       // 1. ALWAYS fetch and paint opaque DPI-scaled redaction masks FIRST.
       const rawRedactionRects =
@@ -1708,46 +2097,297 @@ export class BrowserActionDriver {
     }
   }
 
-  private async getElementBox(entry: AriaRefEntry): Promise<{
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    cx: number;
-    cy: number;
-  } | null> {
+  private async getElementBox(entry: AriaRefEntry): Promise<ElementViewportBox | null> {
+    return getElementBoxViaCdp(this.cdp, entry.backendNodeId, entry.cdpSessionId);
+  }
+
+  private async toViewportElementBox(
+    entry: Pick<AriaRefEntry, 'frameId' | 'cdpSessionId'>,
+    localBox: ElementViewportBox,
+  ): Promise<ElementViewportBox> {
+    if (!entry.cdpSessionId) {
+      return localBox;
+    }
+    const fallbackTargetId = this.snapshotEngine
+      .getAttachedIframeTargets()
+      .find((t) => t.cdpSessionId === entry.cdpSessionId)?.targetId;
+    const offset = await resolveIframeViewportOffset(this.cdp, entry.frameId, fallbackTargetId);
+    return {
+      x: localBox.x + offset.offsetX,
+      y: localBox.y + offset.offsetY,
+      width: localBox.width,
+      height: localBox.height,
+      cx: localBox.cx + offset.offsetX,
+      cy: localBox.cy + offset.offsetY,
+    };
+  }
+
+  private async resolveCurrentViewport(): Promise<{ width: number; height: number } | null> {
+    if (this.getViewport) {
+      const vp = this.getViewport();
+      if (Number.isFinite(vp.width) && vp.width > 0 && Number.isFinite(vp.height) && vp.height > 0) {
+        return vp;
+      }
+    }
+    const metrics = await this.safeGetLayoutMetrics();
+    const width =
+      metrics?.cssLayoutViewport?.clientWidth ??
+      metrics?.layoutViewport?.clientWidth ??
+      metrics?.cssVisualViewport?.clientWidth ??
+      metrics?.visualViewport?.clientWidth;
+    const height =
+      metrics?.cssLayoutViewport?.clientHeight ??
+      metrics?.layoutViewport?.clientHeight ??
+      metrics?.cssVisualViewport?.clientHeight ??
+      metrics?.visualViewport?.clientHeight;
+    if (
+      typeof width === 'number' &&
+      Number.isFinite(width) &&
+      width > 0 &&
+      typeof height === 'number' &&
+      Number.isFinite(height) &&
+      height > 0
+    ) {
+      return { width, height };
+    }
+    return null;
+  }
+
+  private async emitPointer(
+    signal: AbortSignal,
+    params: {
+      action: AgentPointerAction;
+      x: number;
+      y: number;
+      box?: AgentPointerBox | null;
+      viewport?: { width: number; height: number } | null;
+    },
+  ): Promise<void> {
+    if (!this.onPointer) {
+      return;
+    }
+    if (signal.aborted || this.lock.isHumanControl() || this.lock.isPaused()) {
+      return;
+    }
+    const viewport = params.viewport ?? (await this.resolveCurrentViewport());
+    if (!viewport) {
+      return;
+    }
+    if (signal.aborted || this.lock.isHumanControl() || this.lock.isPaused()) {
+      return;
+    }
+    const payload = normalizeAgentPointer({
+      sessionId: this.sessionId,
+      tabId: this.tabId,
+      action: params.action,
+      x: params.x,
+      y: params.y,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      box: params.box
+        ? {
+            x: params.box.x,
+            y: params.box.y,
+            width: params.box.width,
+            height: params.box.height,
+          }
+        : undefined,
+      ts: this.now(),
+    });
+    if (!payload) {
+      return;
+    }
     try {
-      const boxResp = await this.cdp.send<CdpBoxModelResponse>(
-        'DOM.getBoxModel',
-        { backendNodeId: entry.backendNodeId },
-        entry.cdpSessionId,
+      this.onPointer(payload);
+    } catch {
+      // Telemetry failures must never disrupt browser automation.
+    }
+  }
+
+  private async buildOopifRedactionSessions(): Promise<{
+    oopifSessions: OopifRedactionSessionArg[];
+    oopifOffsetBySession: Map<string, { offsetX: number; offsetY: number }>;
+    unverifiedFrameIds: Set<string>;
+  }> {
+    const attachedIframes = this.snapshotEngine.getAttachedIframeTargets();
+    const oopifSessions: OopifRedactionSessionArg[] = [];
+    const oopifOffsetBySession = new Map<string, { offsetX: number; offsetY: number }>();
+    const unverifiedFrameIds = new Set<string>();
+    if (attachedIframes.length === 0) {
+      return { oopifSessions, oopifOffsetBySession, unverifiedFrameIds };
+    }
+
+    const frameIdByCdpSession = new Map<string, string>();
+    for (const ref of this.snapshotEngine.getCurrentRefs()) {
+      if (ref.cdpSessionId && ref.frameId && !frameIdByCdpSession.has(ref.cdpSessionId)) {
+        frameIdByCdpSession.set(ref.cdpSessionId, ref.frameId);
+      }
+    }
+
+    let childFrames: Array<{ id: string; url?: string }> | null = null;
+    const ensureChildFrames = async (): Promise<Array<{ id: string; url?: string }>> => {
+      if (childFrames !== null) {
+        return childFrames;
+      }
+      const collected: Array<{ id: string; url?: string }> = [];
+      try {
+        const treeResp = await this.cdp.send<{
+          frameTree?: {
+            frame?: { id?: string; url?: string };
+            childFrames?: Array<unknown>;
+          };
+        }>('Page.getFrameTree', {});
+        const walk = (node: unknown, isRoot: boolean): void => {
+          if (!node || typeof node !== 'object') return;
+          const rec = node as {
+            frame?: { id?: string; url?: string };
+            childFrames?: Array<unknown>;
+          };
+          if (!isRoot && typeof rec.frame?.id === 'string' && rec.frame.id.length > 0) {
+            collected.push({
+              id: rec.frame.id,
+              ...(typeof rec.frame.url === 'string' ? { url: rec.frame.url } : {}),
+            });
+          }
+          if (Array.isArray(rec.childFrames)) {
+            for (const child of rec.childFrames) {
+              walk(child, false);
+            }
+          }
+        };
+        walk(treeResp?.frameTree, true);
+      } catch {
+        // Best-effort when Page.getFrameTree is unavailable in minimal mocks.
+      }
+      childFrames = collected;
+      return childFrames;
+    };
+
+    for (const iframeTarget of attachedIframes) {
+      let resolvedFrameId = frameIdByCdpSession.get(iframeTarget.cdpSessionId);
+      if (!resolvedFrameId) {
+        const frames = await ensureChildFrames();
+        const exactMatch = frames.find((f) => f.id === iframeTarget.targetId);
+        const urlMatch =
+          exactMatch ??
+          (iframeTarget.url ? frames.find((f) => f.url === iframeTarget.url) : undefined);
+        resolvedFrameId = urlMatch?.id ?? iframeTarget.targetId;
+      }
+
+      let resolvedOffset = await resolveFrameOwnerOffsetOnce(this.cdp, resolvedFrameId);
+      if (!resolvedOffset.found && iframeTarget.targetId !== resolvedFrameId) {
+        resolvedOffset = await resolveFrameOwnerOffsetOnce(this.cdp, iframeTarget.targetId);
+      }
+
+      if (resolvedOffset.found) {
+        oopifOffsetBySession.set(iframeTarget.cdpSessionId, {
+          offsetX: resolvedOffset.offsetX,
+          offsetY: resolvedOffset.offsetY,
+        });
+        oopifSessions.push({
+          cdpSessionId: iframeTarget.cdpSessionId,
+          frameId: resolvedFrameId,
+          offsetX: resolvedOffset.offsetX,
+          offsetY: resolvedOffset.offsetY,
+        });
+      } else {
+        // Leave offsetX/offsetY undefined so SessionRedactorGuard can still fall back to record.frameId.
+        unverifiedFrameIds.add(resolvedFrameId);
+        unverifiedFrameIds.add(iframeTarget.targetId);
+        oopifSessions.push({
+          cdpSessionId: iframeTarget.cdpSessionId,
+          frameId: resolvedFrameId,
+        });
+      }
+    }
+
+    return { oopifSessions, oopifOffsetBySession, unverifiedFrameIds };
+  }
+
+  private async assertCoordinateClickNotTainted(
+    x: number,
+    y: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // 1. Run getRedactionRects FIRST (including verified OOPIF frameId offsets) so any
+    //    dynamically discovered replacement nodes (e.g. "Show Password" v-if inputs) are
+    //    registered in taintedNodeIds before DOM.getNodeForLocation hit-testing below.
+    let redactionRects: Array<{
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      frameId?: string;
+    }>;
+    let unverifiedFrameIds: Set<string>;
+    try {
+      const built = await this.buildOopifRedactionSessions();
+      unverifiedFrameIds = built.unverifiedFrameIds;
+      redactionRects =
+        built.oopifSessions.length > 0
+          ? await (this.redactor as RedactorGuardWithOopif).getRedactionRects(
+              this.cdp,
+              built.oopifSessions,
+            )
+          : await this.redactor.getRedactionRects(this.cdp);
+    } catch (err) {
+      if (err instanceof BrowserEngineError) {
+        throw err;
+      }
+      throw new BrowserEngineError(
+        'SECRET_TAINTED_BLOCKED',
+        'Coordinate click blocked fail-closed because secret-tainted redaction bounds could not be verified',
       );
-      const quad = boxResp.model?.border ?? boxResp.model?.content;
-      if (quad) {
-        const bounds = computeQuadBounds(quad);
-        if (bounds) {
-          return bounds;
+    }
+
+    for (const rect of redactionRects) {
+      if (
+        x >= rect.x &&
+        x <= rect.x + rect.width &&
+        y >= rect.y &&
+        y <= rect.y + rect.height
+      ) {
+        throw new BrowserEngineError(
+          'SECRET_TAINTED_BLOCKED',
+          'Coordinate click inside a secret-tainted or masked input region is blocked',
+          { action: 'click' },
+        );
+      }
+      if (rect.frameId && unverifiedFrameIds.has(rect.frameId)) {
+        // Fail closed when an OOPIF redaction rect exists whose top-level iframe owner offset could not be verified.
+        const verified = await resolveFrameOwnerOffsetOnce(this.cdp, rect.frameId);
+        if (!verified.found) {
+          throw new BrowserEngineError(
+            'SECRET_TAINTED_BLOCKED',
+            'Coordinate click blocked fail-closed because tainted OOPIF frame offset could not be verified',
+            { action: 'click' },
+          );
         }
       }
-    } catch {
-      // Fallback to DOM.getContentQuads below.
     }
 
+    assertNotAborted(signal);
+
+    // 2. Hit-test top-level DOM node AFTER dynamic taint discovery in getRedactionRects.
     try {
-      const quadsResp = await this.cdp.send<CdpContentQuadsResponse>(
-        'DOM.getContentQuads',
-        { backendNodeId: entry.backendNodeId },
-        entry.cdpSessionId,
-      );
-      const firstQuad = quadsResp.quads?.[0];
-      if (firstQuad) {
-        return computeQuadBounds(firstQuad);
+      const hit = await this.cdp.send<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
+        x: Math.round(x),
+        y: Math.round(y),
+        includeUserAgentShadowDOM: false,
+      });
+      if (typeof hit?.backendNodeId === 'number' && hit.backendNodeId > 0) {
+        this.assertGuardedAction({
+          kind: 'click',
+          backendNodeId: hit.backendNodeId,
+          isHumanControl: false,
+        });
       }
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof BrowserEngineError) {
+        throw err;
+      }
+      // Best-effort when DOM.getNodeForLocation is unsupported in minimal mocks; redaction rect check above is authoritative.
     }
-
-    return null;
   }
 
   private async safeGetLayoutMetrics(): Promise<CdpLayoutMetricsResponse | undefined> {
@@ -1759,42 +2399,7 @@ export class BrowserActionDriver {
   }
 
   private async safeGetIframeOffset(frameId: string): Promise<{ offsetX: number; offsetY: number }> {
-    try {
-      const owner = await this.cdp.send<{ backendNodeId?: number }>('DOM.getFrameOwner', {
-        frameId,
-      });
-      const backendNodeId = owner?.backendNodeId;
-      if (typeof backendNodeId !== 'number' || !Number.isInteger(backendNodeId) || backendNodeId <= 0) {
-        return { offsetX: 0, offsetY: 0 };
-      }
-      try {
-        const quadsResp = await this.cdp.send<CdpContentQuadsResponse>('DOM.getContentQuads', {
-          backendNodeId,
-        });
-        const firstQuad = quadsResp?.quads?.[0];
-        if (firstQuad) {
-          const bounds = computeQuadBounds(firstQuad);
-          if (bounds) {
-            return { offsetX: bounds.x, offsetY: bounds.y };
-          }
-        }
-      } catch {
-        // Fallback to DOM.getBoxModel below.
-      }
-      const boxResp = await this.cdp.send<CdpBoxModelResponse>('DOM.getBoxModel', {
-        backendNodeId,
-      });
-      const quad = boxResp?.model?.content ?? boxResp?.model?.border;
-      if (quad) {
-        const bounds = computeQuadBounds(quad);
-        if (bounds) {
-          return { offsetX: bounds.x, offsetY: bounds.y };
-        }
-      }
-    } catch {
-      // Best-effort when DOM.getFrameOwner is unavailable.
-    }
-    return { offsetX: 0, offsetY: 0 };
+    return resolveIframeViewportOffset(this.cdp, frameId);
   }
 
   private async readPageMeta(

@@ -59,6 +59,11 @@ Fish strictly isolates **Agent Plane** automation from **Owner Plane** administr
 - Switching or closing the active tab advances the session-wide monotonic `ariaEpoch` and invalidates stale `@e1` refs from the previous tab; always run `browser_snapshot` after switching tabs.
 - Closing the last remaining tab automatically replaces it with a fresh `about:blank` tab (exempt from tab caps) so the session and any active Fishtank takeover stay alive.
 
+### Live Agent Cursor & Click Telemetry (`v0.3.1` / `pointer.v1`)
+- Fish v0.3.1 advertises Owner Protocol `v1.2` and the `pointer.v1` capability in `GET /api/v1/owner/info` and Owner WebSocket `welcome`.
+- Agent-driven actions (`click`, `dblclick`, `hover`, `move`, `fill`, `fill_secret`, `type`, `select`, `scroll`) broadcast lightweight out-of-band `agent.pointer` WebSocket events (`sessionId`, `tabId`, viewport-clamped `(x, y)`, `viewportWidth`, `viewportHeight`, `action`, optional clipped `box`, `ts`) strictly to subscribed Owner WS viewers with zero target-page DOM injection.
+- **Zero-leak & takeover isolation:** `agent.pointer` payloads never include typed text, form values, selected options, `secretRef` tokens, or element labels; events are never emitted during `human_control`, `paused`, or active `privacy.mask`, and newly subscribed viewers replay only a fresh active pointer (5-second TTL).
+
 ### `fish` CLI Cheat Sheet
 
 #### Agent Plane Browser Commands

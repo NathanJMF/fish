@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   AdblockStatsSchema,
+  AgentPointerPayloadSchema,
   BinaryFrameError,
   FishNodeConfigSchema,
   OWNER_PROTOCOL_MAJOR,
@@ -16,9 +17,11 @@ import {
   OwnerTabCreateResponseSchema,
   OwnerTabListResponseSchema,
   OwnerWsClientMessageSchema,
+  OwnerWsServerMessageSchema,
   PROTOCOL_VERSION,
   RemoteInputEventSchema,
   SessionSummarySchema,
+  WsServerAgentPointerSchema,
   decodeBinaryFrame,
   encodeBinaryFrame,
   isValidCidr,
@@ -198,6 +201,20 @@ describe('@fish/protocol — canonical contract-vectors/v1.json', () => {
     }
     for (const v of p.navigateResponses.invalid) {
       expect(OwnerNavigateResponseSchema.safeParse(v).success).toBe(false);
+    }
+  });
+
+  it('validates v1.2 agent.pointer telemetry vectors (pointer.v1)', () => {
+    for (const v of vectors.agentPointerEvents.valid) {
+      expect(WsServerAgentPointerSchema.safeParse(v).success, v.action).toBe(true);
+      expect(OwnerWsServerMessageSchema.safeParse(v).success, v.action).toBe(true);
+      expect(AgentPointerPayloadSchema.safeParse(v).success, v.action).toBe(true);
+      const parsed = parseOwnerWsServerMessage(v);
+      expect(parsed.known, v.action).toBe(true);
+    }
+    for (const v of vectors.agentPointerEvents.invalid) {
+      expect(WsServerAgentPointerSchema.safeParse(v).success).toBe(false);
+      expect(OwnerWsServerMessageSchema.safeParse(v).success).toBe(false);
     }
   });
 });

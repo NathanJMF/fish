@@ -4,6 +4,8 @@ import {
   type OwnerAuthContext,
 } from '@fish/control-plane';
 import {
+  AGENT_POINTER_CAPABILITY,
+  AgentPointerPayloadSchema,
   BINARY_FRAME_FLAG_IMMEDIATE,
   BINARY_FRAME_FLAG_TAKEOVER,
   OWNER_PROTOCOL_MAJOR,
@@ -11,6 +13,8 @@ import {
   OwnerWsClientMessageSchema,
   encodeBinaryFrame,
   type ActivityEvent,
+  type AgentPointerAction,
+  type AgentPointerPayload,
   type LanTlsPin,
   type NodeMetricsPayload,
   type OwnerNodeInfo,
@@ -42,6 +46,14 @@ export const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
 export const DEFAULT_MAX_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_WEDGED_SOCKET_TIMEOUT_MS = 15_000;
 export const DEFAULT_METRICS_INTERVAL_MS = 10_000;
+export const DEFAULT_POINTER_CONTINUOUS_MIN_INTERVAL_MS = 33; // ~30 Hz
+export const DEFAULT_POINTER_CACHE_TTL_MS = 5_000; // 5s active replay TTL
+
+const CONTINUOUS_POINTER_ACTIONS: ReadonlySet<AgentPointerAction> = new Set([
+  'move',
+  'hover',
+  'scroll',
+]);
 
 const TIER_CREDIT_WINDOW: Readonly<Record<Exclude<StreamTier, 'none'>, number>> = {
   thumb: 1,
@@ -64,6 +76,8 @@ export interface OwnerWsHubOptions {
   maxBufferedBytes?: number;
   wedgedSocketTimeoutMs?: number;
   metricsIntervalMs?: number;
+  pointerContinuousMinIntervalMs?: number;
+  pointerCacheTtlMs?: number;
   now?: () => number;
 }
 
@@ -121,12 +135,20 @@ export class OwnerWsHub {
   private readonly maxBufferedBytes: number;
   private readonly wedgedSocketTimeoutMs: number;
   private readonly metricsIntervalMs: number;
+  private readonly pointerContinuousMinIntervalMs: number;
+  private readonly pointerCacheTtlMs: number;
   private readonly now: () => number;
   private readonly startedAtMs: number;
 
   private readonly clients = new Set<ConnectedOwnerClient>();
   private readonly clientsById = new Map<string, ConnectedOwnerClient>();
   private readonly preEncodedSessionIds = new Map<SessionId, Uint8Array>();
+  private readonly lastAgentPointers = new Map<SessionId, AgentPointerPayload>();
+  private readonly lastContinuousPointerSentMs = new Map<SessionId, number>();
+  private readonly pendingContinuousPointers = new Map<
+    SessionId,
+    { event: AgentPointerPayload; timer: ReturnType<typeof setTimeout> }
+  >();
   private metricsTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: OwnerWsHubOptions) {
@@ -139,6 +161,7 @@ export class OwnerWsHub {
       'takeover.file_chooser.v1',
       'adblock.v1',
       'tabs.v1',
+      AGENT_POINTER_CAPABILITY,
     ];
     this.sessionManager = options.sessionManager;
     this.screencastManager = options.screencastManager;
@@ -151,6 +174,9 @@ export class OwnerWsHub {
     this.wedgedSocketTimeoutMs =
       options.wedgedSocketTimeoutMs ?? DEFAULT_WEDGED_SOCKET_TIMEOUT_MS;
     this.metricsIntervalMs = options.metricsIntervalMs ?? DEFAULT_METRICS_INTERVAL_MS;
+    this.pointerContinuousMinIntervalMs =
+      options.pointerContinuousMinIntervalMs ?? DEFAULT_POINTER_CONTINUOUS_MIN_INTERVAL_MS;
+    this.pointerCacheTtlMs = options.pointerCacheTtlMs ?? DEFAULT_POINTER_CACHE_TTL_MS;
     this.now = options.now ?? (() => Date.now());
     this.startedAtMs = this.now();
 
@@ -252,11 +278,19 @@ export class OwnerWsHub {
   }
 
   public broadcastSessionUpdated(session: SessionSummary): void {
+    if (
+      session.state === 'human_control' ||
+      session.state === 'paused' ||
+      session.state === 'closed'
+    ) {
+      this.clearAgentPointer(session.sessionId);
+    }
     this.broadcastJson({ type: 'session.updated', session });
   }
 
   public broadcastSessionClosed(sessionId: SessionId, reason?: string): void {
     this.preEncodedSessionIds.delete(sessionId);
+    this.clearAgentPointer(sessionId);
     for (const client of this.clients) {
       client.subscriptions.delete(sessionId);
       client.unackedSeqs.delete(sessionId);
@@ -269,12 +303,98 @@ export class OwnerWsHub {
   }
 
   public broadcastPrivacyMask(sessionId: SessionId, active: boolean, reason?: string): void {
+    if (active) {
+      this.clearAgentPointer(sessionId);
+    }
     this.broadcastJson({
       type: 'privacy.mask',
       sessionId,
       active,
       ...(reason ? { reason } : {}),
     });
+  }
+
+  /**
+   * Clears cached live agent pointer telemetry and cancels any pending throttled continuous
+   * flush for `sessionId` (called on close, tab change, privacy mask, pause, or takeover).
+   */
+  public clearAgentPointer(sessionId: SessionId): void {
+    const pending = this.pendingContinuousPointers.get(sessionId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingContinuousPointers.delete(sessionId);
+    }
+    this.lastContinuousPointerSentMs.delete(sessionId);
+    this.lastAgentPointers.delete(sessionId);
+  }
+
+  /**
+   * Broadcasts a strictly non-secret `agent.pointer` telemetry event to Owner WS clients
+   * subscribed to `payload.sessionId`.
+   *
+   * - Validates payload against `AgentPointerPayloadSchema` (stripping any extra fields).
+   * - Strictly gated on active non-`human_control`, non-`paused`, non-`acquiring`,
+   *   non-`privacyMasked`, matching `activeTabId` session state.
+   * - Throttles/coalesces continuous actions (`move`, `hover`, `scroll`) with a keep-latest
+   *   trailing flush while delivering discrete actions (`click`, `dblclick`, `fill`,
+   *   `fill_secret`, `type`, `select`) immediately (canceling superseded continuous flushes).
+   */
+  public broadcastAgentPointer(rawPayload: AgentPointerPayload): void {
+    const parsed = AgentPointerPayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      return;
+    }
+    const payload = parsed.data;
+    if (!this.canEmitAgentPointer(payload.sessionId, payload.tabId)) {
+      return;
+    }
+
+    if (CONTINUOUS_POINTER_ACTIONS.has(payload.action)) {
+      const nowMs = this.now();
+      const lastSent = this.lastContinuousPointerSentMs.get(payload.sessionId);
+      const elapsed = lastSent === undefined ? Infinity : nowMs - lastSent;
+
+      if (elapsed < 0 || elapsed >= this.pointerContinuousMinIntervalMs) {
+        const existingPending = this.pendingContinuousPointers.get(payload.sessionId);
+        if (existingPending) {
+          clearTimeout(existingPending.timer);
+          this.pendingContinuousPointers.delete(payload.sessionId);
+        }
+        this.lastContinuousPointerSentMs.set(payload.sessionId, nowMs);
+        this.deliverAgentPointerNow(payload);
+        return;
+      }
+
+      const existingPending = this.pendingContinuousPointers.get(payload.sessionId);
+      if (existingPending) {
+        existingPending.event = payload;
+        return;
+      }
+
+      const delayMs = Math.max(1, this.pointerContinuousMinIntervalMs - elapsed);
+      const entry: { event: AgentPointerPayload; timer: ReturnType<typeof setTimeout> } = {
+        event: payload,
+        timer: setTimeout(() => {
+          this.pendingContinuousPointers.delete(payload.sessionId);
+          if (!this.canEmitAgentPointer(entry.event.sessionId, entry.event.tabId)) {
+            return;
+          }
+          this.lastContinuousPointerSentMs.set(entry.event.sessionId, this.now());
+          this.deliverAgentPointerNow(entry.event);
+        }, delayMs),
+      };
+      entry.timer.unref?.();
+      this.pendingContinuousPointers.set(payload.sessionId, entry);
+      return;
+    }
+
+    // Discrete action: cancel any superseded trailing continuous flush and deliver immediately.
+    const existingPending = this.pendingContinuousPointers.get(payload.sessionId);
+    if (existingPending) {
+      clearTimeout(existingPending.timer);
+      this.pendingContinuousPointers.delete(payload.sessionId);
+    }
+    this.deliverAgentPointerNow(payload);
   }
 
   public broadcastTlsPending(approval: PendingTlsApproval): void {
@@ -316,6 +436,9 @@ export class OwnerWsHub {
   }
 
   public broadcastTakeoverState(state: TakeoverStatePayload): void {
+    if (state.status !== 'idle') {
+      this.clearAgentPointer(state.sessionId);
+    }
     this.broadcastJson({ type: 'takeover.state', ...state });
   }
 
@@ -391,6 +514,12 @@ export class OwnerWsHub {
       clearInterval(this.metricsTimer);
       this.metricsTimer = null;
     }
+    for (const pending of this.pendingContinuousPointers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingContinuousPointers.clear();
+    this.lastContinuousPointerSentMs.clear();
+    this.lastAgentPointers.clear();
     for (const client of Array.from(this.clients)) {
       if (client.helloTimer !== null) {
         clearTimeout(client.helloTimer);
@@ -532,6 +661,8 @@ export class OwnerWsHub {
       case 'stream.subscribe': {
         const affectedSessions = new Set<SessionId>();
         const newlyVisibleSessions: Array<{ sessionId: SessionId; tier: Exclude<StreamTier, 'none'> }> = [];
+        const newlySubscribedPointerSessions: SessionId[] = [];
+        const cachedPointersBeforeAwait = new Map<SessionId, AgentPointerPayload>();
 
         for (const [sessionId, nextTier] of Object.entries(msg.subscriptions)) {
           const prevTier = client.subscriptions.get(sessionId) ?? 'none';
@@ -547,6 +678,13 @@ export class OwnerWsHub {
             affectedSessions.add(sessionId);
             if (nextTier !== 'none') {
               newlyVisibleSessions.push({ sessionId, tier: nextTier });
+              if (prevTier === 'none') {
+                newlySubscribedPointerSessions.push(sessionId);
+                const cachedPointer = this.lastAgentPointers.get(sessionId);
+                if (cachedPointer) {
+                  cachedPointersBeforeAwait.set(sessionId, cachedPointer);
+                }
+              }
             }
           }
         }
@@ -563,6 +701,38 @@ export class OwnerWsHub {
           if (cached) {
             this.sendCachedFrameToClient(client, sessionId, tier, cached);
           }
+        }
+
+        // Replay fresh active agent pointer (within 5s TTL) on none -> visible subscription
+        // without duplicating live pointers delivered during `await setSessionTier`.
+        for (const sessionId of newlySubscribedPointerSessions) {
+          if (!client.authenticated || client.ws.readyState !== WebSocket.OPEN) {
+            break;
+          }
+          const currentTier = client.subscriptions.get(sessionId) ?? 'none';
+          if (currentTier === 'none') {
+            continue;
+          }
+          const cachedBefore = cachedPointersBeforeAwait.get(sessionId);
+          if (!cachedBefore) {
+            continue;
+          }
+          if (this.lastAgentPointers.get(sessionId) !== cachedBefore) {
+            continue;
+          }
+          const nowMs = this.now();
+          if (nowMs - cachedBefore.ts > this.pointerCacheTtlMs) {
+            this.lastAgentPointers.delete(sessionId);
+            continue;
+          }
+          if (!this.canEmitAgentPointer(sessionId, cachedBefore.tabId)) {
+            continue;
+          }
+          this.sendAgentPointerToClient(
+            client,
+            JSON.stringify({ type: 'agent.pointer', ...cachedBefore }),
+            nowMs,
+          );
         }
         return;
       }
@@ -884,6 +1054,79 @@ export class OwnerWsHub {
       if (!params.immediateCapture) {
         unacked.delete(seq);
       }
+    }
+  }
+
+  private canEmitAgentPointer(sessionId: SessionId, tabId: string): boolean {
+    const session = this.sessionManager.getSession(sessionId);
+    if (!session || session.closed) {
+      return false;
+    }
+    if (
+      session.state === 'human_control' ||
+      session.state === 'paused' ||
+      session.state === 'keeper_fill' ||
+      session.state === 'closed'
+    ) {
+      return false;
+    }
+    if (
+      session.lock.isHumanControl() ||
+      session.lock.isPaused() ||
+      session.lock.isNonPreemptibleActive()
+    ) {
+      return false;
+    }
+    if (this.takeoverManager.getTakeoverState(sessionId).status !== 'idle') {
+      return false;
+    }
+    if (this.screencastManager.getStatus(sessionId)?.privacyMasked === true) {
+      return false;
+    }
+    if (session.activeTabId !== tabId) {
+      return false;
+    }
+    return true;
+  }
+
+  private deliverAgentPointerNow(payload: AgentPointerPayload): void {
+    this.lastAgentPointers.set(payload.sessionId, payload);
+    const serialized = JSON.stringify({ type: 'agent.pointer', ...payload });
+    const nowMs = this.now();
+
+    for (const client of Array.from(this.clients)) {
+      if (!client.authenticated || client.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      const tier = client.subscriptions.get(payload.sessionId);
+      if (!tier || tier === 'none') {
+        continue;
+      }
+      this.sendAgentPointerToClient(client, serialized, nowMs);
+    }
+  }
+
+  private sendAgentPointerToClient(
+    client: ConnectedOwnerClient,
+    serialized: string,
+    nowMs: number,
+  ): void {
+    if (client.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (client.ws.bufferedAmount > this.maxBufferedBytes) {
+      if (client.saturatedSinceMs === null) {
+        client.saturatedSinceMs = nowMs;
+      } else if (nowMs - client.saturatedSinceMs > this.wedgedSocketTimeoutMs) {
+        client.ws.close(4009, 'backpressure_timeout');
+      }
+      return;
+    }
+    client.saturatedSinceMs = null;
+    try {
+      client.ws.send(serialized);
+    } catch {
+      // Ignore send errors on closing sockets.
     }
   }
 

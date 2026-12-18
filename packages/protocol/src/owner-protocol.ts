@@ -24,9 +24,10 @@ import {
 export * from './binary-frame.js';
 
 export const OWNER_PROTOCOL_MAJOR = 1;
-export const OWNER_PROTOCOL_MINOR = 1;
+export const OWNER_PROTOCOL_MINOR = 2;
 export const OWNER_PROTOCOL_HEADER = 'x-fish-protocol';
 export const OWNER_WS_SUBPROTOCOL = 'fish-owner.v1';
+export const AGENT_POINTER_CAPABILITY = 'pointer.v1';
 
 export const OWNER_TOKEN_PREFIX = 'fown_';
 export const AGENT_TOKEN_PREFIX = 'ftk_';
@@ -467,6 +468,201 @@ export const TakeoverCursorPayloadSchema = z.object({
 
 export type TakeoverCursorPayload = z.infer<typeof TakeoverCursorPayloadSchema>;
 
+// --- Live Agent Pointer & Click Telemetry (pointer.v1 / Owner Protocol v1.2) ---
+
+export const AgentPointerActionSchema = z.enum([
+  'move',
+  'click',
+  'dblclick',
+  'hover',
+  'fill',
+  'fill_secret',
+  'type',
+  'select',
+  'scroll',
+]);
+
+export type AgentPointerAction = z.infer<typeof AgentPointerActionSchema>;
+
+export const AgentPointerBoxSchema = z.object({
+  x: z.number().finite().min(0),
+  y: z.number().finite().min(0),
+  width: z.number().finite().positive(),
+  height: z.number().finite().positive(),
+});
+
+export type AgentPointerBox = z.infer<typeof AgentPointerBoxSchema>;
+
+const AgentPointerPayloadObjectSchema = z.object({
+  sessionId: SessionIdSchema,
+  tabId: TabIdSchema,
+  x: z.number().finite().min(0),
+  y: z.number().finite().min(0),
+  viewportWidth: z.number().finite().positive(),
+  viewportHeight: z.number().finite().positive(),
+  action: AgentPointerActionSchema,
+  box: AgentPointerBoxSchema.optional(),
+  ts: z.number().finite().nonnegative(),
+});
+
+const POINTER_BOUNDS_EPSILON = 1e-6;
+
+function validateAgentPointerBounds(
+  val: z.infer<typeof AgentPointerPayloadObjectSchema>,
+  ctx: z.RefinementCtx,
+): void {
+  if (val.x > val.viewportWidth + POINTER_BOUNDS_EPSILON) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['x'],
+      message: 'x must be within [0, viewportWidth]',
+    });
+  }
+  if (val.y > val.viewportHeight + POINTER_BOUNDS_EPSILON) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['y'],
+      message: 'y must be within [0, viewportHeight]',
+    });
+  }
+  if (val.box) {
+    if (val.box.x + val.box.width > val.viewportWidth + POINTER_BOUNDS_EPSILON) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['box', 'width'],
+        message: 'box.x + box.width must be within viewportWidth',
+      });
+    }
+    if (val.box.y + val.box.height > val.viewportHeight + POINTER_BOUNDS_EPSILON) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['box', 'height'],
+        message: 'box.y + box.height must be within viewportHeight',
+      });
+    }
+  }
+}
+
+/**
+ * Scrubbed, strictly non-secret live agent cursor & click telemetry payload (`pointer.v1`).
+ *
+ * Security invariant: MUST NEVER include typed text, form values, `secretRef`, element values,
+ * key names, or sensitive labels — strictly coordinates, viewport dimensions, optional clipped
+ * bounding box, `sessionId`, `tabId`, `action` enum, and epoch timestamp.
+ */
+export const AgentPointerPayloadSchema = AgentPointerPayloadObjectSchema.superRefine(
+  validateAgentPointerBounds,
+);
+
+export type AgentPointerPayload = z.infer<typeof AgentPointerPayloadSchema>;
+
+export interface NormalizeAgentPointerInput {
+  readonly sessionId: string;
+  readonly tabId: string;
+  readonly action: AgentPointerAction;
+  readonly x: number;
+  readonly y: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly box?: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  readonly ts?: number;
+}
+
+function roundPointerCoord(value: number): number {
+  const rounded = Math.round(value * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
+}
+
+function clampFinite(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Normalizes and clamps raw CSS viewport coordinates and an optional element bounding box
+ * into a schema-validated, strictly allowlisted `AgentPointerPayload`.
+ *
+ * Returns `null` if coordinates, viewport dimensions, `sessionId`, or `tabId` are invalid.
+ */
+export function normalizeAgentPointer(
+  input: NormalizeAgentPointerInput,
+): AgentPointerPayload | null {
+  const { viewportWidth, viewportHeight } = input;
+  if (
+    !Number.isFinite(viewportWidth) ||
+    viewportWidth <= 0 ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return null;
+  }
+  if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) {
+    return null;
+  }
+
+  const ts = input.ts ?? Date.now();
+  if (!Number.isFinite(ts) || ts < 0) {
+    return null;
+  }
+
+  const vw = viewportWidth;
+  const vh = viewportHeight;
+  const x = clampFinite(roundPointerCoord(clampFinite(input.x, 0, vw)), 0, vw);
+  const y = clampFinite(roundPointerCoord(clampFinite(input.y, 0, vh)), 0, vh);
+
+  let normalizedBox: AgentPointerBox | undefined;
+  const rawBox = input.box;
+  if (
+    rawBox &&
+    Number.isFinite(rawBox.x) &&
+    Number.isFinite(rawBox.y) &&
+    Number.isFinite(rawBox.width) &&
+    Number.isFinite(rawBox.height) &&
+    rawBox.width >= 0 &&
+    rawBox.height >= 0
+  ) {
+    const bx1 = clampFinite(roundPointerCoord(clampFinite(rawBox.x, 0, vw)), 0, vw);
+    const by1 = clampFinite(roundPointerCoord(clampFinite(rawBox.y, 0, vh)), 0, vh);
+    const bx2 = clampFinite(
+      roundPointerCoord(clampFinite(rawBox.x + rawBox.width, 0, vw)),
+      0,
+      vw,
+    );
+    const by2 = clampFinite(
+      roundPointerCoord(clampFinite(rawBox.y + rawBox.height, 0, vh)),
+      0,
+      vh,
+    );
+    const maxBw = Math.max(0, Math.floor((vw - bx1 + 1e-9) * 100) / 100);
+    const maxBh = Math.max(0, Math.floor((vh - by1 + 1e-9) * 100) / 100);
+    const bw = Math.min(roundPointerCoord(bx2 - bx1), maxBw);
+    const bh = Math.min(roundPointerCoord(by2 - by1), maxBh);
+    if (bw > 0 && bh > 0) {
+      normalizedBox = { x: bx1, y: by1, width: bw, height: bh };
+    }
+  }
+
+  // Strictly allowlisted literal — zero DOM text, values, labels, or secretRef fields can enter.
+  const candidate = {
+    sessionId: input.sessionId,
+    tabId: input.tabId,
+    x,
+    y,
+    viewportWidth: vw,
+    viewportHeight: vh,
+    action: input.action,
+    ...(normalizedBox ? { box: normalizedBox } : {}),
+    ts,
+  };
+
+  const parsed = AgentPointerPayloadSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
 export const NodeMetricsPayloadSchema = z.object({
   nodeId: z.string().min(1).max(64),
   timestamp: z.string().datetime(),
@@ -819,30 +1015,47 @@ const WsServerNodeMetricsSchema = NodeMetricsPayloadSchema.extend({
   type: z.literal('node.metrics'),
 });
 
-export const OwnerWsServerMessageSchema = z.discriminatedUnion('type', [
-  WsServerWelcomeSchema,
-  WsServerPongSchema,
-  WsServerErrorSchema,
-  WsServerTakeoverAcquiredSchema,
-  WsServerTakeoverReleasedSchema,
-  WsServerSessionsSnapshotSchema,
-  WsServerSessionUpdatedSchema,
-  WsServerSessionClosedSchema,
-  WsServerPrivacyMaskSchema,
-  WsServerTlsPendingSchema,
-  WsServerTlsResolvedSchema,
-  WsServerDialogOpenedSchema,
-  WsServerDialogClosedSchema,
-  WsServerAuth401PendingSchema,
-  WsServerAuth401ResolvedSchema,
-  WsServerActivityEventSchema,
-  WsServerTakeoverStateSchema,
-  WsServerTakeoverRevokedSchema,
-  WsServerTakeoverCursorSchema,
-  WsServerTakeoverSelectOpenedSchema,
-  WsServerTakeoverFileChooserOpenedSchema,
-  WsServerNodeMetricsSchema,
-]);
+const WsServerAgentPointerObjectSchema = AgentPointerPayloadObjectSchema.extend({
+  type: z.literal('agent.pointer'),
+});
+
+export const WsServerAgentPointerSchema = WsServerAgentPointerObjectSchema.superRefine(
+  validateAgentPointerBounds,
+);
+
+export type WsServerAgentPointer = z.infer<typeof WsServerAgentPointerSchema>;
+
+export const OwnerWsServerMessageSchema = z
+  .discriminatedUnion('type', [
+    WsServerWelcomeSchema,
+    WsServerPongSchema,
+    WsServerErrorSchema,
+    WsServerTakeoverAcquiredSchema,
+    WsServerTakeoverReleasedSchema,
+    WsServerSessionsSnapshotSchema,
+    WsServerSessionUpdatedSchema,
+    WsServerSessionClosedSchema,
+    WsServerPrivacyMaskSchema,
+    WsServerTlsPendingSchema,
+    WsServerTlsResolvedSchema,
+    WsServerDialogOpenedSchema,
+    WsServerDialogClosedSchema,
+    WsServerAuth401PendingSchema,
+    WsServerAuth401ResolvedSchema,
+    WsServerActivityEventSchema,
+    WsServerTakeoverStateSchema,
+    WsServerTakeoverRevokedSchema,
+    WsServerTakeoverCursorSchema,
+    WsServerTakeoverSelectOpenedSchema,
+    WsServerTakeoverFileChooserOpenedSchema,
+    WsServerNodeMetricsSchema,
+    WsServerAgentPointerObjectSchema,
+  ])
+  .superRefine((msg, ctx) => {
+    if (msg.type === 'agent.pointer') {
+      validateAgentPointerBounds(msg, ctx);
+    }
+  });
 
 export type OwnerWsServerMessage = z.infer<typeof OwnerWsServerMessageSchema>;
 
@@ -869,6 +1082,7 @@ export const KNOWN_OWNER_WS_SERVER_MESSAGE_TYPES: ReadonlySet<string> = new Set<
   'takeover.select_opened',
   'takeover.file_chooser_opened',
   'node.metrics',
+  'agent.pointer',
 ]);
 
 export type ParsedOwnerWsServerMessage =

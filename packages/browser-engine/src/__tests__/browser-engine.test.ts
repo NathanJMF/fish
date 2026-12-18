@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PNG } from 'pngjs';
 import type {
+  AgentPointerPayload,
   CdpEventHandler,
   CdpSessionTransport,
   GuardedAction,
@@ -1404,5 +1405,379 @@ describe('BrowserActionDriver security & behavior', () => {
 
     tabA.dispose();
     tabB.dispose();
+  });
+
+  it('emits zero-DOM-footprint agent.pointer telemetry across all driver actions, OOPIF offsets, and coordinate clamping', async () => {
+    const cdp = new MockCdpTransport();
+    const redactor = new MockRedactorGuard();
+    const lock = new SessionLockImpl();
+    const pointers: AgentPointerPayload[] = [];
+    let tick = 1_734_480_000_000;
+
+    const frameTree: CdpFrameTree = {
+      frame: { id: 'main', url: 'https://example.com/form' },
+      childFrames: [
+        {
+          frame: { id: 'child-frame-1', parentId: 'main', url: 'https://child.example.com/widget' },
+        },
+      ],
+    };
+    cdp.onMethod('Page.getFrameTree', () => ({ frameTree }));
+    cdp.onMethod('Page.getNavigationHistory', () => ({
+      currentIndex: 0,
+      entries: [{ id: 1, url: 'https://example.com/form', title: 'Form Page' }],
+    }));
+    cdp.onMethod('Accessibility.getFullAXTree', (_params, sessionId) => {
+      if (sessionId === 'oopif-sess-1') {
+        return {
+          nodes: [
+            { nodeId: 'ir', role: { value: 'RootWebArea' }, childIds: ['ib'] },
+            { nodeId: 'ib', role: { value: 'button' }, name: { value: 'Child Submit' }, backendDOMNodeId: 77 },
+          ] satisfies CdpAXNode[],
+        };
+      }
+      return {
+        nodes: [
+          { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['b1', 't1', 's1'] },
+          { nodeId: 'b1', role: { value: 'button' }, name: { value: 'Go' }, backendDOMNodeId: 10 },
+          { nodeId: 't1', role: { value: 'textbox' }, name: { value: 'Secret Note' }, backendDOMNodeId: 11 },
+          { nodeId: 's1', role: { value: 'combobox' }, name: { value: 'Region' }, backendDOMNodeId: 12 },
+        ] satisfies CdpAXNode[],
+      };
+    });
+    cdp.onMethod('DOM.getFrameOwner', (params) => {
+      if (params?.['frameId'] === 'child-frame-1') {
+        return { backendNodeId: 500 };
+      }
+      return {};
+    });
+    cdp.onMethod('DOM.getContentQuads', (params) => {
+      if (params?.['backendNodeId'] === 500) {
+        return { quads: [[100, 200, 500, 200, 500, 500, 100, 500]] };
+      }
+      return { quads: [] };
+    });
+    cdp.onMethod('DOM.getBoxModel', (params, sessionId) => {
+      const id = params?.['backendNodeId'];
+      if (sessionId === 'oopif-sess-1' && id === 77) {
+        // Iframe-local (20, 30, 80x40) -> top-level (120, 230, 80x40), center (160, 250)
+        return { model: { border: [20, 30, 100, 30, 100, 70, 20, 70] } };
+      }
+      if (id === 10) {
+        return { model: { border: [100, 100, 200, 100, 200, 140, 100, 140] } };
+      }
+      if (id === 11) {
+        return { model: { border: [50, 200, 250, 200, 250, 232, 50, 232] } };
+      }
+      if (id === 12) {
+        return { model: { border: [50, 260, 210, 260, 210, 290, 50, 290] } };
+      }
+      return {};
+    });
+    cdp.onMethod('DOM.resolveNode', () => ({ object: { objectId: 'obj-select-1' } }));
+
+    const driver = new BrowserActionDriver({
+      sessionId: 'sess_ptr_01',
+      tabId: 'tab_ptr_01',
+      cdp,
+      redactor,
+      lock,
+      getViewport: () => ({ width: 1280, height: 720 }),
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      onPointer: (ev) => pointers.push(ev),
+    });
+
+    // Attach OOPIF target with targetId != frameId (matched by URL) to verify frameId-first lookup
+    cdp.emit('Target.attachedToTarget', {
+      sessionId: 'oopif-sess-1',
+      targetInfo: {
+        targetId: 'unrelated-target-id',
+        type: 'iframe',
+        url: 'https://child.example.com/widget',
+      },
+    });
+
+    await driver.snapshot();
+
+    await driver.click({ ref: '@e1' });
+    await driver.click({ ref: '@e1', clickCount: 2 });
+    await driver.hover({ ref: '@e1' });
+    await driver.move({ x: 1500, y: -10 }); // Clamped to (1280, 0)
+    await driver.clickAt({ x: 300, y: 400 });
+    await driver.type({ ref: '@e2', text: 'do-not-leak-typed-value', clear: false });
+    await driver.type({ ref: '@e2', text: 'do-not-leak-filled-value', clear: true });
+    await driver.select({ ref: '@e3', values: ['do-not-leak-option'] });
+    await driver.scroll({ direction: 'down', amount: 300 });
+    await driver.click({ ref: '@f1e1' }); // OOPIF click
+
+    // Tainted fallback path for select() also emits 'select' without leaking values
+    redactor.markTainted();
+    await driver.select({ ref: '@e3', values: ['tainted-option-secret'] });
+
+    expect(pointers.map((p) => p.action)).toEqual([
+      'click',
+      'dblclick',
+      'hover',
+      'move',
+      'click',
+      'type',
+      'fill',
+      'select',
+      'scroll',
+      'click',
+      'select',
+    ]);
+
+    // Verify exact coordinates, viewport, OOPIF offset, and clamping
+    expect(pointers[0]).toMatchObject({
+      sessionId: 'sess_ptr_01',
+      tabId: 'tab_ptr_01',
+      x: 150,
+      y: 120,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      box: { x: 100, y: 100, width: 100, height: 40 },
+    });
+    expect(pointers[3]).toMatchObject({
+      action: 'move',
+      x: 1280,
+      y: 0,
+    });
+    expect(pointers[3]?.box).toBeUndefined();
+    expect(pointers[4]).toMatchObject({
+      action: 'click',
+      x: 300,
+      y: 400,
+    });
+    expect(pointers[8]).toMatchObject({
+      action: 'scroll',
+      x: 640,
+      y: 360,
+    });
+    // OOPIF click uses iframe-local coords in CDP dispatch, but top-level offset coords in pointer event!
+    expect(pointers[9]).toMatchObject({
+      action: 'click',
+      x: 160,
+      y: 250,
+      box: { x: 120, y: 230, width: 80, height: 40 },
+    });
+    const oopifMouseCall = cdp.calls.find(
+      (c) => c.method === 'Input.dispatchMouseEvent' && c.sessionId === 'oopif-sess-1' && c.params?.['type'] === 'mousePressed',
+    );
+    expect(oopifMouseCall?.params).toMatchObject({ x: 60, y: 50 });
+
+    // Strict zero-leak check across all emitted pointer payloads
+    const serialized = JSON.stringify(pointers);
+    expect(serialized).not.toContain('do-not-leak');
+    expect(serialized).not.toContain('tainted-option-secret');
+    expect(serialized).not.toContain('Secret Note');
+    expect(serialized).not.toContain('Region');
+
+    // Zero target-page DOM injection (no Runtime.evaluate, CSS.createStyleSheet, or DOM.setAttributeValue)
+    const forbiddenDomMethods = new Set([
+      'Runtime.evaluate',
+      'CSS.createStyleSheet',
+      'CSS.setStyleSheetText',
+      'DOM.setAttributeValue',
+    ]);
+    expect(cdp.calls.some((c) => forbiddenDomMethods.has(c.method))).toBe(false);
+
+    driver.dispose();
+  });
+
+  it('enforces clickAt tainted-session lockdown and suppresses pointer emission on abort/human_control/pause', async () => {
+    const cdp = new MockCdpTransport();
+    const redactor = new MockRedactorGuard();
+    const lock = new SessionLockImpl();
+    const pointers: AgentPointerPayload[] = [];
+
+    redactor.markTainted();
+    redactor.addTaintedNode(42);
+    redactor.redactionRects = [{ x: 200, y: 200, width: 120, height: 32 }];
+    cdp.onMethod('DOM.getNodeForLocation', (params) => {
+      if (params?.['x'] === 50 && params?.['y'] === 50) {
+        return { backendNodeId: 42 };
+      }
+      return { backendNodeId: 99 };
+    });
+
+    const driver = new BrowserActionDriver({
+      sessionId: 'sess_tainted_ptr',
+      tabId: 'tab_tainted_01',
+      cdp,
+      redactor,
+      lock,
+      getViewport: () => ({ width: 1280, height: 720 }),
+      onPointer: (ev) => pointers.push(ev),
+    });
+
+    // Right-click blocked on tainted session
+    await expect(driver.clickAt({ x: 10, y: 10, button: 'right' })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
+    // Tainted node hit via DOM.getNodeForLocation blocked
+    await expect(driver.clickAt({ x: 50, y: 50 })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
+    // Coordinate inside redaction rect blocked even if DOM.getNodeForLocation returns untainted node
+    await expect(driver.clickAt({ x: 250, y: 215 })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
+    // Non-finite coords rejected
+    await expect(driver.clickAt({ x: Number.NaN, y: 10 })).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+    });
+    await expect(driver.move({ x: Number.POSITIVE_INFINITY, y: 10 })).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+    });
+    expect(pointers).toHaveLength(0);
+
+    // Safe untainted coordinate succeeds
+    await driver.clickAt({ x: 10, y: 10 });
+    expect(pointers).toHaveLength(1);
+    expect(pointers[0]).toMatchObject({ action: 'click', x: 10, y: 10 });
+
+    // Abort-window suppression: if takeover aborts mid-flight during a CDP await, NO pointer emits!
+    let resolveDelayedMove!: () => void;
+    cdp.onMethod('Input.dispatchMouseEvent', () => new Promise<void>((res) => {
+      resolveDelayedMove = res;
+    }));
+    const movePromise = driver.move({ x: 400, y: 300 });
+    // Yield so move enters Input.dispatchMouseEvent, then acquire human takeover (aborts signal!)
+    await Promise.resolve();
+    const takeoverPromise = lock.acquireHumanTakeover({ timeoutMs: 2000 });
+    resolveDelayedMove();
+    await expect(movePromise).rejects.toThrow();
+    await takeoverPromise;
+    expect(pointers).toHaveLength(1);
+
+    // While in human_control, driver actions are rejected and zero pointers emit
+    await expect(driver.move({ x: 120, y: 120 })).rejects.toBeInstanceOf(HumanControlError);
+    expect(pointers).toHaveLength(1);
+
+    driver.dispose();
+  });
+
+  it('blocks clickAt inside tainted OOPIF regions when targetId !== frameId and runs getRedactionRects before DOM.getNodeForLocation', async () => {
+    const cdp = new MockCdpTransport();
+    const lock = new SessionLockImpl();
+    const callOrder: string[] = [];
+    const seenOopifSessions: Array<{
+      cdpSessionId: string;
+      frameId?: string;
+      offsetX?: number;
+      offsetY?: number;
+    }> = [];
+
+    const baseRedactor = new MockRedactorGuard();
+    baseRedactor.markTainted();
+    // Override getRedactionRects to record call order, capture OOPIF offsets, and dynamically taint node 88
+    const oopifAwareRedactor: RedactorGuard & {
+      getRedactionRects(
+        transport: CdpSessionTransport,
+        oopifSessions?: readonly Array<{
+          cdpSessionId: string;
+          frameId?: string;
+          offsetX?: number;
+          offsetY?: number;
+        }>[number][],
+      ): Promise<RedactionRect[]>;
+    } = Object.assign(baseRedactor, {
+      async getRedactionRects(
+        _transport: CdpSessionTransport,
+        oopifSessions?: readonly {
+          cdpSessionId: string;
+          frameId?: string;
+          offsetX?: number;
+          offsetY?: number;
+        }[],
+      ): Promise<RedactionRect[]> {
+        callOrder.push('getRedactionRects');
+        // Simulate Vue/React dynamic "Show Password" replacement node discovery
+        baseRedactor.addTaintedNode(88);
+        if (oopifSessions) {
+          seenOopifSessions.push(...oopifSessions);
+          return oopifSessions.map((s) => ({
+            x: 20 + (s.offsetX ?? 0),
+            y: 30 + (s.offsetY ?? 0),
+            width: 100,
+            height: 30,
+            frameId: s.frameId,
+          }));
+        }
+        return [];
+      },
+    });
+
+    cdp.onMethod('Page.getFrameTree', () => ({
+      frameTree: {
+        frame: { id: 'main', url: 'https://example.com/' },
+        childFrames: [
+          { frame: { id: 'child-frame-real', parentId: 'main', url: 'https://auth.example.com/box' } },
+        ],
+      },
+    }));
+    cdp.onMethod('DOM.getFrameOwner', (params) => {
+      if (params?.['frameId'] === 'child-frame-real') {
+        return { backendNodeId: 600 };
+      }
+      return {};
+    });
+    cdp.onMethod('DOM.getContentQuads', (params) => {
+      if (params?.['backendNodeId'] === 600) {
+        return { quads: [[300, 400, 700, 400, 700, 600, 300, 600]] };
+      }
+      return { quads: [] };
+    });
+    cdp.onMethod('DOM.getNodeForLocation', (params) => {
+      callOrder.push('DOM.getNodeForLocation');
+      if (params?.['x'] === 50 && params?.['y'] === 50) {
+        return { backendNodeId: 88 };
+      }
+      return { backendNodeId: 999 };
+    });
+
+    const driver = new BrowserActionDriver({
+      sessionId: 'sess_oopif_taint',
+      tabId: 'tab_oopif_01',
+      cdp,
+      redactor: oopifAwareRedactor,
+      lock,
+      getViewport: () => ({ width: 1280, height: 720 }),
+    });
+
+    // Attach OOPIF whose targetId !== frameId (matched via Page.getFrameTree child URL)
+    cdp.emit('Target.attachedToTarget', {
+      sessionId: 'oopif-auth-sess',
+      targetInfo: {
+        targetId: 'mismatched-target-id',
+        type: 'iframe',
+        url: 'https://auth.example.com/box',
+      },
+    });
+
+    // 1. Clicking inside OOPIF tainted input at top-level (320..420, 430..460) MUST be blocked!
+    await expect(driver.clickAt({ x: 350, y: 445 })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
+    expect(seenOopifSessions).toContainEqual({
+      cdpSessionId: 'oopif-auth-sess',
+      frameId: 'child-frame-real',
+      offsetX: 300,
+      offsetY: 400,
+    });
+
+    // 2. Clicking dynamically-tainted replacement node (node 88 at 50,50) MUST be blocked because
+    //    getRedactionRects ran BEFORE DOM.getNodeForLocation!
+    callOrder.length = 0;
+    await expect(driver.clickAt({ x: 50, y: 50 })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
+    expect(callOrder).toEqual(['getRedactionRects', 'DOM.getNodeForLocation']);
+
+    driver.dispose();
   });
 });

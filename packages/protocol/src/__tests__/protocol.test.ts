@@ -132,8 +132,8 @@ const SAMPLE_DELTA = {
 };
 
 describe('@fish/protocol — session & security contracts', () => {
-  it('exports protocol version 0.3.0 and all session states / activity kinds / tool error codes', () => {
-    expect(PROTOCOL_VERSION).toBe('0.3.0');
+  it('exports protocol version 0.3.1 and all session states / activity kinds / tool error codes', () => {
+    expect(PROTOCOL_VERSION).toBe('0.3.1');
 
     expect(SessionStateSchema.options).toEqual([
       'idle',

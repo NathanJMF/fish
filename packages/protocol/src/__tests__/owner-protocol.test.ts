@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_POINTER_CAPABILITY,
   AGENT_TOKEN_PREFIX,
   AGENT_TOKEN_REGEX,
+  AgentPointerActionSchema,
+  AgentPointerBoxSchema,
+  AgentPointerPayloadSchema,
   AgentTokenSchema,
   BINARY_FRAME_FLAG_IMMEDIATE,
   BINARY_FRAME_FLAG_TAKEOVER,
@@ -41,8 +45,10 @@ import {
   WsClientTabCloseSchema,
   WsClientTabNewSchema,
   WsClientTabSwitchSchema,
+  WsServerAgentPointerSchema,
   decodeBinaryFrame,
   encodeBinaryFrame,
+  normalizeAgentPointer,
   parseOwnerWsServerMessage,
   safeParseOwnerWsServerMessage,
 } from '../index.js';
@@ -56,7 +62,8 @@ const JPEG_SAMPLE = Uint8Array.from([
 describe('@fish/protocol — Owner Plane constants, tokens & DTOs', () => {
   it('exports exact protocol version, header, subprotocol, and token formats', () => {
     expect(OWNER_PROTOCOL_MAJOR).toBe(1);
-    expect(OWNER_PROTOCOL_MINOR).toBe(1);
+    expect(OWNER_PROTOCOL_MINOR).toBe(2);
+    expect(AGENT_POINTER_CAPABILITY).toBe('pointer.v1');
     expect(OWNER_PROTOCOL_HEADER).toBe('x-fish-protocol');
     expect(OWNER_WS_SUBPROTOCOL).toBe('fish-owner.v1');
     expect(OWNER_TOKEN_PREFIX).toBe('fown_');
@@ -354,7 +361,8 @@ describe('@fish/protocol — Owner WebSocket messages & forward-compatible parsi
   });
 
   it('handles known, unknown-future-type, extra-field, and malformed server messages safely', () => {
-    expect(KNOWN_OWNER_WS_SERVER_MESSAGE_TYPES.size).toBe(22);
+    expect(KNOWN_OWNER_WS_SERVER_MESSAGE_TYPES.size).toBe(23);
+    expect(KNOWN_OWNER_WS_SERVER_MESSAGE_TYPES.has('agent.pointer')).toBe(true);
 
     const known = parseOwnerWsServerMessage({
       type: 'takeover.cursor',
@@ -392,6 +400,201 @@ describe('@fish/protocol — Owner WebSocket messages & forward-compatible parsi
     expect(
       OwnerWsServerMessageSchema.safeParse({ type: 'future.event.v1_5' }).success,
     ).toBe(false);
+  });
+
+  it('validates agent.pointer (pointer.v1) schemas, strips sensitive extra fields, and normalizes/clamps coordinates', () => {
+    expect(AgentPointerActionSchema.options).toEqual([
+      'move',
+      'click',
+      'dblclick',
+      'hover',
+      'fill',
+      'fill_secret',
+      'type',
+      'select',
+      'scroll',
+    ]);
+
+    expect(AgentPointerBoxSchema.safeParse({ x: 0, y: 0, width: 10, height: 10 }).success).toBe(true);
+    expect(AgentPointerBoxSchema.safeParse({ x: -1, y: 0, width: 10, height: 10 }).success).toBe(false);
+    expect(AgentPointerBoxSchema.safeParse({ x: 0, y: 0, width: 0, height: 10 }).success).toBe(false);
+
+    // Extra sensitive fields (text, value, secretRef, label) MUST be stripped cleanly
+    const parsedMsg = parseOwnerWsServerMessage({
+      type: 'agent.pointer',
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      x: 320,
+      y: 200,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'fill_secret',
+      box: { x: 220, y: 184, width: 200, height: 32 },
+      ts: 1734480000000,
+      text: 'should-be-stripped',
+      value: 'super-secret-value',
+      secretRef: 'kpref_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      label: 'Password Field',
+    });
+    expect(parsedMsg.known).toBe(true);
+    if (parsedMsg.known) {
+      expect(parsedMsg.message.type).toBe('agent.pointer');
+      expect(Object.keys(parsedMsg.message).sort()).toEqual([
+        'action',
+        'box',
+        'sessionId',
+        'tabId',
+        'ts',
+        'type',
+        'viewportHeight',
+        'viewportWidth',
+        'x',
+        'y',
+      ]);
+    }
+
+    // Rejects out-of-bounds coordinates, non-finite values, and overflowing boxes
+    expect(
+      WsServerAgentPointerSchema.safeParse({
+        type: 'agent.pointer',
+        sessionId: 'sess_1',
+        tabId: 'tab_01',
+        x: 1300,
+        y: 100,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        action: 'click',
+        ts: 1000,
+      }).success,
+    ).toBe(false);
+    expect(
+      AgentPointerPayloadSchema.safeParse({
+        sessionId: 'sess_1',
+        tabId: 'tab_01',
+        x: Number.NaN,
+        y: 100,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        action: 'click',
+        ts: 1000,
+      }).success,
+    ).toBe(false);
+    expect(
+      OwnerWsServerMessageSchema.safeParse({
+        type: 'agent.pointer',
+        sessionId: 'sess_1',
+        tabId: 'tab_01',
+        x: 100,
+        y: 100,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        action: 'click',
+        box: { x: 1200, y: 100, width: 100, height: 20 },
+        ts: 1000,
+      }).success,
+    ).toBe(false);
+
+    // normalizeAgentPointer clamps coordinates, clips boxes, handles .xx5 edge rounding without overshoot
+    const edgeClipped = normalizeAgentPointer({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'click',
+      x: 1400,
+      y: -25,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      box: { x: 0.005, y: -10, width: 1279.995, height: 50 },
+      ts: 1734480000123,
+    });
+    expect(edgeClipped).toEqual({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'click',
+      x: 1280,
+      y: 0,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      box: { x: 0.01, y: 0, width: 1279.99, height: 40 },
+      ts: 1734480000123,
+    });
+
+    // Completely offscreen box is omitted while coordinates clamp cleanly
+    const offscreen = normalizeAgentPointer({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'scroll',
+      x: 2000,
+      y: 900,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      box: { x: 1400, y: 800, width: 100, height: 40 },
+      ts: 1734480000124,
+    });
+    expect(offscreen).toEqual({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'scroll',
+      x: 1280,
+      y: 720,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      ts: 1734480000124,
+    });
+
+    // Sub-0.005px box rounds to 0 width and is omitted cleanly
+    const tinyBox = normalizeAgentPointer({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'move',
+      x: 10,
+      y: 20,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      box: { x: 10, y: 20, width: 0.001, height: 10 },
+      ts: 1734480000125,
+    });
+    expect(tinyBox?.box).toBeUndefined();
+
+    // Fractional >2-decimal viewport never overshoots box bounds after rounding
+    const fractionalVp = normalizeAgentPointer({
+      sessionId: 'sess_1',
+      tabId: 'tab_01',
+      action: 'click',
+      x: 640,
+      y: 360,
+      viewportWidth: 1280.006,
+      viewportHeight: 720.006,
+      box: { x: 0.01, y: 0.01, width: 1280, height: 720 },
+      ts: 1734480000126,
+    });
+    expect(fractionalVp).not.toBeNull();
+    expect(fractionalVp?.box).toEqual({ x: 0.01, y: 0.01, width: 1279.99, height: 719.99 });
+
+    // Non-finite or non-positive viewport returns null
+    expect(
+      normalizeAgentPointer({
+        sessionId: 'sess_1',
+        tabId: 'tab_01',
+        action: 'click',
+        x: 10,
+        y: 10,
+        viewportWidth: 0,
+        viewportHeight: 720,
+        ts: 1000,
+      }),
+    ).toBeNull();
+    expect(
+      normalizeAgentPointer({
+        sessionId: 'sess_1',
+        tabId: 'tab_01',
+        action: 'click',
+        x: Number.POSITIVE_INFINITY,
+        y: 10,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        ts: 1000,
+      }),
+    ).toBeNull();
   });
 });
 

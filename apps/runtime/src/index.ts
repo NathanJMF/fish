@@ -8,6 +8,8 @@ import {
   BrowserActionDriver,
   BrowserEngineError,
   SessionLockError,
+  resolveElementViewportBox,
+  type ElementViewportBox,
 } from '@fish/browser-engine';
 import {
   AGENT_TOKEN_PREFIX,
@@ -44,11 +46,14 @@ import {
   type SecretRedeemer,
 } from '@fish/keeper-bridge';
 import {
+  AGENT_POINTER_CAPABILITY,
   OWNER_PROTOCOL_MAJOR,
   OWNER_PROTOCOL_MINOR,
   isIpInCidr,
+  normalizeAgentPointer,
   parseCidr,
   type ActivityEvent,
+  type AgentPointerPayload,
   type BrowserAskHumanResponse,
   type BrowserFillSecretResponse,
   type BrowserNavigateResponse,
@@ -96,7 +101,7 @@ export * from './owner-takeover.js';
 export * from './owner-ws-hub.js';
 export * from './discovery-announcer.js';
 
-export const FISH_RUNTIME_VERSION = '0.3.0';
+export const FISH_RUNTIME_VERSION = '0.3.1';
 export const DEFAULT_ADBLOCK_AUTO_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_KEEPER_AUTO_PAIR_TIMEOUT_MS = 2_000;
 export const DEFAULT_KEEPER_AUTO_PAIR_BACKOFF_MS: readonly number[] = [
@@ -233,6 +238,8 @@ export interface CreateFishRuntimeOptions {
   takeoverLeaseDurationMs?: number;
   takeoverDisconnectGraceMs?: number;
   metricsIntervalMs?: number;
+  pointerContinuousMinIntervalMs?: number;
+  pointerCacheTtlMs?: number;
   /** Optional override for periodic adblock auto-refresh timer when `config.adblock.autoRefresh === true` (default: 24h). */
   adblockAutoRefreshIntervalMs?: number;
   /** Optional override for writing runtime.json / tokens (e.g. skipWindowsAcl in unit tests). */
@@ -760,6 +767,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
       wsHub.broadcastSessionUpdated(summary);
     },
     onActiveTabChanged: async (sessionId, tab) => {
+      wsHub.clearAgentPointer(sessionId);
       await takeoverManager.onActiveTabChanged(sessionId, tab.cdp, tab.tabRedactor);
     },
     onPendingTlsApproval: (approval) => {
@@ -820,6 +828,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     'takeover.file_chooser.v1',
     'adblock.v1',
     'tabs.v1',
+    AGENT_POINTER_CAPABILITY,
   ];
 
   const getNodeInfo = (): OwnerNodeInfo => ({
@@ -851,6 +860,8 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     getAdblockTotalBlocked: () => adblockEngine.getStats().totalBlocked,
     helloTimeoutMs: options.helloTimeoutMs,
     metricsIntervalMs: options.metricsIntervalMs,
+    pointerContinuousMinIntervalMs: options.pointerContinuousMinIntervalMs,
+    pointerCacheTtlMs: options.pointerCacheTtlMs,
     now,
   });
 
@@ -932,11 +943,26 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     if (!tab.driver) {
       tab.driver = new BrowserActionDriver({
         sessionId: managed.sessionId,
+        tabId: tab.tabId,
         cdp: tab.cdp,
         redactor: tab.tabRedactor,
         lock: createPassThroughLock(managed),
         snapshotEngine: tab.snapshotEngine,
         initialState: managed.state,
+        getViewport: () => ({ ...managed.viewport }),
+        now,
+        onPointer: (event) => {
+          if (
+            managed.closed ||
+            managed.state === 'human_control' ||
+            managed.state === 'paused' ||
+            managed.lock.isHumanControl() ||
+            managed.lock.isPaused()
+          ) {
+            return;
+          }
+          wsHub.broadcastAgentPointer(event);
+        },
       });
     }
     return tab.driver;
@@ -1415,14 +1441,32 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
 
             // Acquire non-preemptible lock ONCE at the outer boundary, resolve activeTab + refs INSIDE,
             // and pass the pass-through SessionLock adapter into fillSecret (zero self-deadlock!).
-            return (await withSessionExclusive(
+            const fillOutcome = await withSessionExclusive(
               managed,
-              async (_signal, controlEpoch) => {
+              async (signal, controlEpoch) => {
                 const tab = sessionManager.getActiveTab(managed);
                 const targetEntry = tab.snapshotEngine.resolveRef(req.ref, req.epoch);
                 const submitEntry = req.submitRef
                   ? tab.snapshotEngine.resolveRef(req.submitRef, req.epoch)
                   : undefined;
+
+                // Best-effort zero-leak geometry capture helper (never reads values, text, or labels).
+                const captureEntryBox = async (
+                  entry: typeof targetEntry,
+                ): Promise<ElementViewportBox | null> => {
+                  try {
+                    return await resolveElementViewportBox(tab.cdp, tab.snapshotEngine, entry);
+                  } catch {
+                    return null;
+                  }
+                };
+                const capturedBoxes: {
+                  target: ElementViewportBox | null;
+                  submit: ElementViewportBox | null;
+                } = {
+                  target: null,
+                  submit: null,
+                };
 
                 const wc = tab.window.webContents;
                 const isSubframeTarget =
@@ -1452,7 +1496,15 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
                   expectedField: req.expectedField,
                   screencast: {
                     pause: () => screencastManager.setKeeperFillActive(req.sessionId, true),
-                    resume: () => screencastManager.setKeeperFillActive(req.sessionId, false),
+                    resume: async () => {
+                      await screencastManager.setKeeperFillActive(req.sessionId, false);
+                      // Capture post-focus, pre-submit geometry after DOM.focus scrolled target into view
+                      // and before optional submitRef click can trigger navigation.
+                      capturedBoxes.target = await captureEntryBox(targetEntry);
+                      if (submitEntry) {
+                        capturedBoxes.submit = await captureEntryBox(submitEntry);
+                      }
+                    },
                   },
                   insertUserCss:
                     isSubframeTarget || !wc.insertCSS
@@ -1478,6 +1530,55 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
                   },
                 );
 
+                const pointerEvents: AgentPointerPayload[] = [];
+                if (!signal.aborted) {
+                  const vp = { ...managed.viewport };
+                  const targetBox = capturedBoxes.target;
+                  if (targetBox) {
+                    const fillPtr = normalizeAgentPointer({
+                      sessionId: req.sessionId,
+                      tabId: tab.tabId,
+                      action: 'fill_secret',
+                      x: targetBox.cx,
+                      y: targetBox.cy,
+                      viewportWidth: vp.width,
+                      viewportHeight: vp.height,
+                      box: {
+                        x: targetBox.x,
+                        y: targetBox.y,
+                        width: targetBox.width,
+                        height: targetBox.height,
+                      },
+                      ts: now(),
+                    });
+                    if (fillPtr) {
+                      pointerEvents.push(fillPtr);
+                    }
+                  }
+                  const submitBox = capturedBoxes.submit;
+                  if (filled.submitted && submitBox) {
+                    const submitPtr = normalizeAgentPointer({
+                      sessionId: req.sessionId,
+                      tabId: tab.tabId,
+                      action: 'click',
+                      x: submitBox.cx,
+                      y: submitBox.cy,
+                      viewportWidth: vp.width,
+                      viewportHeight: vp.height,
+                      box: {
+                        x: submitBox.x,
+                        y: submitBox.y,
+                        width: submitBox.width,
+                        height: submitBox.height,
+                      },
+                      ts: now(),
+                    });
+                    if (submitPtr) {
+                      pointerEvents.push(submitPtr);
+                    }
+                  }
+                }
+
                 const response: BrowserFillSecretResponse = {
                   sessionId: req.sessionId,
                   filled: true,
@@ -1490,10 +1591,19 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
                   ariaEpoch: nextAriaEpoch,
                   controlEpoch,
                 };
-                return response;
+                return { response, pointerEvents, aborted: signal.aborted };
               },
               { nonPreemptible: true },
-            )) as ToolResponseMap[K];
+            );
+
+            // Emit strictly non-secret pointer events immediately AFTER non-preemptible keeper_fill
+            // lock & privacy.mask have cleared cleanly.
+            if (!fillOutcome.aborted && !managed.closed) {
+              for (const ptr of fillOutcome.pointerEvents) {
+                wsHub.broadcastAgentPointer(ptr);
+              }
+            }
+            return fillOutcome.response as ToolResponseMap[K];
           }
 
           case 'browser_ask_human': {
