@@ -357,12 +357,127 @@ export class ScreencastManager {
   }
 
   /**
+   * Rebinds the screencast stream of `sessionId` to a newly activated tab's CDP transport and
+   * WebContents while preserving the session's aggregate `effectiveTier` and `keeperFillActive` state.
+   *
+   * Increments `entry.streamGeneration` synchronously on enqueue so any earlier queued
+   * `reconcileRunningState` cannot start screencasting on the outgoing CDP target.
+   */
+  public async switchActiveTarget(
+    sessionId: SessionId,
+    newCdp: CdpSessionTransport,
+    newWebContents?: WebContentsLike,
+  ): Promise<void> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry || entry.disposed) {
+      return;
+    }
+
+    const targetGeneration = ++entry.streamGeneration;
+    const next = entry.mutexChain
+      .then(async () => {
+        if (entry.disposed) {
+          return;
+        }
+
+        // 1. Cancel any pending ACK timer FIRST so an old frameSessionId ACK never reaches newCdp.
+        this.clearPendingAck(entry);
+
+        const oldCdp = entry.cdp;
+        const oldWc = entry.webContents;
+
+        // 2. Detach listener & stop old screencast + idle old WebContents.
+        oldCdp.off('Page.screencastFrame', entry.onFrameEvent);
+        if (entry.running) {
+          entry.running = false;
+          entry.activeTier = 'none';
+          await oldCdp.send('Page.stopScreencast').catch(() => undefined);
+        } else {
+          entry.activeTier = 'none';
+        }
+        if (oldWc && oldWc !== newWebContents && !oldWc.isDestroyed()) {
+          oldWc.stopPainting?.();
+          oldWc.setFrameRate?.(IDLE_OSR_FRAME_RATE);
+        }
+
+        // 3. Swap target & clear dedup + zeroize cached frame RAM.
+        entry.cdp = newCdp;
+        entry.webContents = newWebContents;
+        this.zeroizeCachedFrame(entry);
+
+        if (entry.disposed) {
+          return;
+        }
+
+        // 4. Bind Page.screencastFrame listener on new target.
+        newCdp.on('Page.screencastFrame', entry.onFrameEvent);
+
+        // If superseded by a newer transition while awaiting stopScreencast, let the newer op proceed.
+        if (targetGeneration !== entry.streamGeneration) {
+          return;
+        }
+
+        if (!this.shouldRun(entry)) {
+          this.applyIdleOsrState(entry);
+          return;
+        }
+
+        const desiredTier = entry.effectiveTier as Exclude<StreamTier, 'none'>;
+        const preset = SCREENCAST_TIER_PRESETS[desiredTier];
+
+        if (newWebContents && !newWebContents.isDestroyed()) {
+          newWebContents.startPainting?.();
+          newWebContents.setFrameRate?.(preset.fps);
+          newWebContents.invalidate?.();
+        }
+
+        entry.running = true;
+        entry.activeTier = desiredTier;
+
+        try {
+          await newCdp.send('Page.startScreencast', {
+            format: 'jpeg',
+            quality: preset.quality,
+            maxWidth: preset.maxWidth,
+            maxHeight: preset.maxHeight,
+            everyNthFrame: preset.everyNthFrame,
+          });
+        } catch {
+          if (targetGeneration === entry.streamGeneration) {
+            entry.running = false;
+            entry.activeTier = 'none';
+            this.applyIdleOsrState(entry);
+          }
+          return;
+        }
+
+        if (entry.disposed || !this.shouldRun(entry)) {
+          entry.running = false;
+          entry.activeTier = 'none';
+          this.clearPendingAck(entry);
+          await newCdp.send('Page.stopScreencast').catch(() => undefined);
+          this.applyIdleOsrState(entry);
+          return;
+        }
+
+        if (targetGeneration === entry.streamGeneration) {
+          await this.captureImmediateFrame(sessionId);
+        }
+      })
+      .catch(() => undefined);
+
+    entry.mutexChain = next;
+    await next;
+  }
+
+  /**
    * Captures a single binary JPEG frame immediately (used on handback, initial static paint,
-   * or explicit refresh). Skipped if `keeperFillActive` or disposed.
+   * tab switch, or explicit refresh). Skipped if `keeperFillActive` or disposed.
    *
    * When the session is idle (`effectiveTier === 'none'`), temporarily pulses Candidate B
    * OSR (`setFrameRate(30)` + `startPainting()`) around `Page.captureScreenshot` with `clip`
-   * and restores `stopPainting()` + `setFrameRate(1)` in `finally`.
+   * and restores `stopPainting()` + `setFrameRate(1)` in `finally` only if the target tab
+   * and `streamGeneration` have not changed.
    */
   public async captureImmediateFrame(sessionId: SessionId): Promise<Uint8Array | null> {
     const entry = this.sessions.get(sessionId);
@@ -370,18 +485,22 @@ export class ScreencastManager {
       return null;
     }
 
+    const genAtStart = entry.streamGeneration;
+    const targetCdp = entry.cdp;
+    const targetWc = entry.webContents;
+
     const viewport = entry.getViewport?.() ?? { width: 1280, height: 800 };
     const width = Math.max(1, Math.round(viewport.width));
     const height = Math.max(1, Math.round(viewport.height));
     const wasIdle = entry.effectiveTier === 'none' && !entry.running;
 
-    if (wasIdle && entry.webContents && !entry.webContents.isDestroyed()) {
-      entry.webContents.setFrameRate?.(30);
-      entry.webContents.startPainting?.();
+    if (wasIdle && targetWc && !targetWc.isDestroyed()) {
+      targetWc.setFrameRate?.(30);
+      targetWc.startPainting?.();
     }
 
     try {
-      const result = await entry.cdp.send<{ data?: string }>('Page.captureScreenshot', {
+      const result = await targetCdp.send<{ data?: string }>('Page.captureScreenshot', {
         format: 'jpeg',
         quality: IMMEDIATE_CAPTURE_QUALITY,
         clip: {
@@ -395,7 +514,7 @@ export class ScreencastManager {
       if (!result || typeof result.data !== 'string' || result.data.length === 0) {
         return null;
       }
-      if (entry.disposed || entry.keeperFillActive) {
+      if (entry.disposed || entry.keeperFillActive || entry.streamGeneration !== genAtStart) {
         return null;
       }
 
@@ -421,11 +540,13 @@ export class ScreencastManager {
         !entry.disposed &&
         entry.effectiveTier === 'none' &&
         !entry.running &&
-        entry.webContents &&
-        !entry.webContents.isDestroyed()
+        targetWc &&
+        targetWc === entry.webContents &&
+        entry.streamGeneration === genAtStart &&
+        !targetWc.isDestroyed()
       ) {
-        entry.webContents.stopPainting?.();
-        entry.webContents.setFrameRate?.(IDLE_OSR_FRAME_RATE);
+        targetWc.stopPainting?.();
+        targetWc.setFrameRate?.(IDLE_OSR_FRAME_RATE);
       }
     }
   }

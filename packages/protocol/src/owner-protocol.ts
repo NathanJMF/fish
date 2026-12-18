@@ -8,6 +8,8 @@ import {
   PendingDialogSummarySchema,
   SessionIdSchema,
   SessionSummarySchema,
+  TabIdSchema,
+  TabSummarySchema,
 } from './session.js';
 import {
   LanTlsPinSchema,
@@ -22,7 +24,7 @@ import {
 export * from './binary-frame.js';
 
 export const OWNER_PROTOCOL_MAJOR = 1;
-export const OWNER_PROTOCOL_MINOR = 0;
+export const OWNER_PROTOCOL_MINOR = 1;
 export const OWNER_PROTOCOL_HEADER = 'x-fish-protocol';
 export const OWNER_WS_SUBPROTOCOL = 'fish-owner.v1';
 
@@ -149,6 +151,74 @@ export const OwnerSessionResumeResponseSchema = z.object({
 });
 
 export type OwnerSessionResumeResponse = z.infer<typeof OwnerSessionResumeResponseSchema>;
+
+// --- Owner Plane Multi-Tab & Navigation HTTP Schemas (v1.1) ---
+
+export const OwnerTabListResponseSchema = z.object({
+  tabs: z.array(TabSummarySchema),
+  activeTabId: TabIdSchema,
+  controlEpoch: z.number().int().min(0),
+});
+
+export type OwnerTabListResponse = z.infer<typeof OwnerTabListResponseSchema>;
+
+export const OwnerTabCreateRequestSchema = z.object({
+  url: AllowedNavigationUrlSchema.default('about:blank'),
+  activate: z.boolean().default(true),
+});
+
+export type OwnerTabCreateRequest = z.infer<typeof OwnerTabCreateRequestSchema>;
+export type OwnerTabCreateRequestInput = z.input<typeof OwnerTabCreateRequestSchema>;
+
+export const OwnerTabCreateResponseSchema = z.object({
+  tab: TabSummarySchema,
+  tabs: z.array(TabSummarySchema),
+  activeTabId: TabIdSchema,
+  session: SessionSummarySchema,
+});
+
+export type OwnerTabCreateResponse = z.infer<typeof OwnerTabCreateResponseSchema>;
+
+export const OwnerTabActivateResponseSchema = z.object({
+  tab: TabSummarySchema,
+  tabs: z.array(TabSummarySchema),
+  activeTabId: TabIdSchema,
+  session: SessionSummarySchema,
+});
+
+export type OwnerTabActivateResponse = z.infer<typeof OwnerTabActivateResponseSchema>;
+
+export const OwnerTabCloseResponseSchema = z.object({
+  closedTabId: TabIdSchema,
+  activeTabId: TabIdSchema,
+  tabs: z.array(TabSummarySchema),
+  session: SessionSummarySchema,
+});
+
+export type OwnerTabCloseResponse = z.infer<typeof OwnerTabCloseResponseSchema>;
+
+export const OwnerNavigateRequestSchema = z
+  .object({
+    action: z.enum(['back', 'forward', 'reload', 'goto']),
+    url: AllowedNavigationUrlSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.action === 'goto' && !val.url) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['url'],
+        message: 'url is required when navigate action is "goto"',
+      });
+    }
+  });
+
+export type OwnerNavigateRequest = z.infer<typeof OwnerNavigateRequestSchema>;
+
+export const OwnerNavigateResponseSchema = z.object({
+  session: SessionSummarySchema,
+});
+
+export type OwnerNavigateResponse = z.infer<typeof OwnerNavigateResponseSchema>;
 
 export const OwnerTokenKindSchema = z.enum(['agent', 'owner']);
 
@@ -549,6 +619,37 @@ const WsClientAuth401CancelSchema = z.object({
   sessionId: SessionIdSchema,
 });
 
+export const WsClientTabNewSchema = z.object({
+  type: z.literal('tab.new'),
+  sessionId: SessionIdSchema,
+  leaseId: LeaseIdSchema,
+  controlEpoch: ControlEpochSchema,
+  url: AllowedNavigationUrlSchema.optional(),
+  activate: z.boolean().optional(),
+});
+
+export type WsClientTabNew = z.infer<typeof WsClientTabNewSchema>;
+
+export const WsClientTabSwitchSchema = z.object({
+  type: z.literal('tab.switch'),
+  sessionId: SessionIdSchema,
+  leaseId: LeaseIdSchema,
+  controlEpoch: ControlEpochSchema,
+  tabId: TabIdSchema,
+});
+
+export type WsClientTabSwitch = z.infer<typeof WsClientTabSwitchSchema>;
+
+export const WsClientTabCloseSchema = z.object({
+  type: z.literal('tab.close'),
+  sessionId: SessionIdSchema,
+  leaseId: LeaseIdSchema,
+  controlEpoch: ControlEpochSchema,
+  tabId: TabIdSchema,
+});
+
+export type WsClientTabClose = z.infer<typeof WsClientTabCloseSchema>;
+
 export const OwnerWsClientMessageSchema = z
   .discriminatedUnion('type', [
     WsClientHelloSchema,
@@ -567,6 +668,9 @@ export const OwnerWsClientMessageSchema = z
     WsClientDialogHandleSchema,
     WsClientAuth401RespondSchema,
     WsClientAuth401CancelSchema,
+    WsClientTabNewSchema,
+    WsClientTabSwitchSchema,
+    WsClientTabCloseSchema,
   ])
   .superRefine((msg, ctx) => {
     if (msg.type === 'input.navigate' && msg.action === 'goto' && !msg.url) {

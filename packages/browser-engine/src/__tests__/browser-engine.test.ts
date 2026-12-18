@@ -1338,4 +1338,71 @@ describe('BrowserActionDriver security & behavior', () => {
 
     driver.dispose();
   });
+
+  it('enforces shared monotonic EpochSource across tabs and non-epoch-bumping background invalidate()', async () => {
+    let sharedEpoch = 0;
+    const epochSource = {
+      getEpoch: () => sharedEpoch,
+      nextEpoch: () => {
+        sharedEpoch += 1;
+        return sharedEpoch;
+      },
+    };
+
+    const makeCdp = (label: string): MockCdpTransport => {
+      const cdp = new MockCdpTransport();
+      cdp.onMethod('Page.getFrameTree', () => ({
+        frameTree: { frame: { id: 'main', url: `https://example.com/${label}` } },
+      }));
+      cdp.onMethod('Accessibility.getFullAXTree', () => ({
+        nodes: [
+          { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['b'] },
+          { nodeId: 'b', role: { value: 'button' }, name: { value: label }, backendDOMNodeId: 11 },
+        ] satisfies CdpAXNode[],
+      }));
+      return cdp;
+    };
+
+    const redactor = new MockRedactorGuard();
+    const tabA = new AriaSnapshotEngine(makeCdp('tab-a'), redactor, epochSource);
+    const tabB = new AriaSnapshotEngine(makeCdp('tab-b'), redactor, epochSource);
+
+    // 1. Capture on Tab A -> epoch 1
+    const snapA = await tabA.capture();
+    expect(snapA.epoch).toBe(1);
+    expect(tabA.getEpoch()).toBe(1);
+    expect(tabA.resolveRef('@e1').name).toBe('tab-a');
+
+    // 2. Background tab B navigates -> invalidate() does NOT advance shared epochSource or break Tab A!
+    tabB.invalidate();
+    expect(sharedEpoch).toBe(1);
+    expect(tabA.resolveRef('@e1').name).toBe('tab-a');
+    expect(() => tabB.resolveRef('@e1')).toThrowError(BrowserEngineError);
+
+    // 3. Switch A -> B: invalidate A, advance epochSource -> 2; capture on B -> epoch 3
+    tabA.invalidate();
+    expect(epochSource.nextEpoch()).toBe(2);
+    // Even without expectedEpoch, stale ref on Tab A or Tab B fails fast with STALE_REF
+    expect(() => tabA.resolveRef('@e1')).toThrowError(/STALE_REF|Stale ref/);
+    expect(() => tabB.resolveRef('@e1')).toThrowError(/STALE_REF|Stale ref/);
+
+    const snapB = await tabB.capture();
+    expect(snapB.epoch).toBe(3);
+    expect(tabB.resolveRef('@e1').name).toBe('tab-b');
+
+    // 4. Switch B -> A: invalidate B, advance epochSource -> 4; old Tab A ref still rejected even without epoch
+    tabB.invalidate();
+    expect(epochSource.nextEpoch()).toBe(4);
+    expect(() => tabA.resolveRef('@e1')).toThrowError(/Stale ref/);
+    expect(() => tabB.resolveRef('@e1')).toThrowError(/Stale ref/);
+
+    // Fresh capture on Tab A gets epoch 5 (strictly monotonic)
+    const snapA2 = await tabA.capture();
+    expect(snapA2.epoch).toBe(5);
+    expect(tabA.resolveRef('@e1', 5).name).toBe('tab-a');
+    expect(() => tabA.resolveRef('@e1', 1)).toThrowError(/Stale ref/);
+
+    tabA.dispose();
+    tabB.dispose();
+  });
 });

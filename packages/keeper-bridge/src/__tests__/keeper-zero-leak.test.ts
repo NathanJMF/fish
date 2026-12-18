@@ -1767,5 +1767,84 @@ describe('@fish/keeper-bridge — Zero-Leak Consumer Pipe, Redactor & Injector',
 
       consumer.clearCredentials();
     });
+
+    it('isolates taintedNodeIds & getRedactionRects per tab while sharing secretTainted & SecretRedactor via createTabScope()', async () => {
+      const sessionGuard = new SessionRedactorGuard();
+      const tabA = sessionGuard.createTabScope();
+      const tabB = sessionGuard.createTabScope();
+
+      const secretVal = 'MultiTab-Secret-998877!';
+      const secretBytes = Buffer.from(secretVal, 'utf8');
+
+      // Tab A fills node backendNodeId=42 and marks tainted
+      tabA.registerSecret(secretBytes, 'password');
+      tabA.markTainted();
+      tabA.addTaintedNode(42, 'frame_a');
+
+      // Shared session-wide tainting across parent & sibling Tab B
+      expect(sessionGuard.isSessionTainted()).toBe(true);
+      expect(tabA.isSessionTainted()).toBe(true);
+      expect(tabB.isSessionTainted()).toBe(true);
+      expect(() => tabB.assertEvaluateAllowed()).toThrow(TaintedSessionError);
+      expect(() => tabB.assertActionAllowed('clipboard_copy')).toThrow(TaintedSessionError);
+
+      // Shared SecretRedactor scrubs secret text on Tab B and parent
+      expect(tabB.scrubText(`leaked=${secretVal}`)).toBe(`leaked=${REDACTED_PLACEHOLDER}`);
+      expect(sessionGuard.scrubText(`leaked=${secretVal}`)).toBe(`leaked=${REDACTED_PLACEHOLDER}`);
+
+      // Strict per-tab taintedNodeIds isolation even when both tabs have backendNodeId === 42
+      expect(tabA.isTaintedNode(42)).toBe(true);
+      expect(tabB.isTaintedNode(42)).toBe(false);
+      expect(sessionGuard.isTaintedNode(42)).toBe(false);
+
+      expect(tabA.scrubNodeValue(42, 'hi')).toBe(REDACTED_PLACEHOLDER);
+      expect(tabB.scrubNodeValue(42, 'hi')).toBe('hi');
+
+      expect(() =>
+        tabA.assertActionAllowed({ kind: 'type', backendNodeId: 42 }),
+      ).toThrow(TaintedSessionError);
+      expect(() =>
+        tabB.assertActionAllowed({ kind: 'type', backendNodeId: 42 }),
+      ).not.toThrow();
+
+      // getRedactionRects isolates tracked node 42 to Tab A only
+      const cdpA = new MockBrowserCdp();
+      cdpA.addElement({
+        backendNodeId: 42,
+        tag: 'input',
+        attributes: { type: 'text' },
+        frameId: 'frame_a',
+        quad: [10, 10, 110, 10, 110, 40, 10, 40],
+        value: 'short',
+        mounted: true,
+      });
+      const cdpB = new MockBrowserCdp();
+      cdpB.addElement({
+        backendNodeId: 42,
+        tag: 'input',
+        attributes: { type: 'text' },
+        frameId: 'frame_b',
+        quad: [10, 10, 110, 10, 110, 40, 10, 40],
+        value: 'unrelated',
+        mounted: true,
+      });
+
+      const rectsA = await tabA.getRedactionRects(cdpA);
+      const rectsB = await tabB.getRedactionRects(cdpB);
+      expect(rectsA.some((r) => r.backendNodeId === 42)).toBe(true);
+      expect(rectsB.some((r) => r.backendNodeId === 42)).toBe(false);
+
+      // Closing Tab A calls tabA.zeroize() — MUST clear ONLY Tab A's node set, NOT shared SecretRedactor!
+      tabA.zeroize();
+      expect(tabA.isTaintedNode(42)).toBe(false);
+      expect(tabB.scrubText(`still-scrubbed=${secretVal}`)).toBe(
+        `still-scrubbed=${REDACTED_PLACEHOLDER}`,
+      );
+
+      // Closing session calls sessionGuard.zeroize() — zeroes shared SecretRedactor buffers
+      sessionGuard.zeroize();
+      expect(tabB.scrubText(secretVal)).toBe(secretVal);
+      expect(sessionGuard.isSessionTainted()).toBe(true);
+    });
   });
 });

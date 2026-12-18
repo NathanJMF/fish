@@ -138,6 +138,7 @@ export class OwnerWsHub {
       'takeover.select.v1',
       'takeover.file_chooser.v1',
       'adblock.v1',
+      'tabs.v1',
     ];
     this.sessionManager = options.sessionManager;
     this.screencastManager = options.screencastManager;
@@ -654,6 +655,43 @@ export class OwnerWsHub {
 
       case 'auth401.cancel': {
         this.sessionManager.cancelAuth401(msg.sessionId);
+        return;
+      }
+
+      case 'tab.new': {
+        await this.takeoverManager.handleTabAction({
+          sessionId: msg.sessionId,
+          clientId,
+          leaseId: msg.leaseId,
+          controlEpoch: msg.controlEpoch,
+          action: {
+            kind: 'new',
+            ...(msg.url !== undefined ? { url: msg.url } : {}),
+            ...(msg.activate !== undefined ? { activate: msg.activate } : {}),
+          },
+        });
+        return;
+      }
+
+      case 'tab.switch': {
+        await this.takeoverManager.handleTabAction({
+          sessionId: msg.sessionId,
+          clientId,
+          leaseId: msg.leaseId,
+          controlEpoch: msg.controlEpoch,
+          action: { kind: 'switch', tabId: msg.tabId },
+        });
+        return;
+      }
+
+      case 'tab.close': {
+        await this.takeoverManager.handleTabAction({
+          sessionId: msg.sessionId,
+          clientId,
+          leaseId: msg.leaseId,
+          controlEpoch: msg.controlEpoch,
+          action: { kind: 'close', tabId: msg.tabId },
+        });
         return;
       }
     }

@@ -6,9 +6,12 @@ import {
 import { OwnerPlaneError } from '@fish/control-plane';
 import {
   AllowedNavigationUrlSchema,
+  type CdpSessionTransport,
+  type RedactorGuard,
   type RemoteInputEvent,
   type RemoteMouseEvent,
   type SessionId,
+  type TabId,
   type TakeoverRevokedPayload,
   type TakeoverSelectOpenedPayload,
   type TakeoverStatePayload,
@@ -70,6 +73,11 @@ export interface OwnerTakeoverManagerOptions {
   now?: () => number;
 }
 
+interface DiscreteQueueEntry {
+  run: () => Promise<void>;
+  onCancel?: (err: Error) => void;
+}
+
 interface SessionTakeoverRecord {
   sessionId: SessionId;
   status: TakeoverStatus | 'releasing';
@@ -88,7 +96,7 @@ interface SessionTakeoverRecord {
   pendingContinuous: RemoteMouseEvent | null;
   continuousTimer: ReturnType<typeof setTimeout> | null;
   lastContinuousDispatchedMs: number;
-  discreteQueue: Array<() => Promise<void>>;
+  discreteQueue: DiscreteQueueEntry[];
   discreteDraining: boolean;
 }
 
@@ -267,7 +275,7 @@ export class OwnerTakeoverManager {
         rec.controlEpoch = nextEpoch;
         rec.dispatcher = new RemoteInputDispatcher({
           cdp: managed.cdp,
-          redactor: managed.redactor,
+          redactor: managed.activeTabRedactor,
         });
         this.armLeaseTimer(rec);
 
@@ -346,7 +354,7 @@ export class OwnerTakeoverManager {
     rec.preTakeoverViewport = { ...managed.viewport };
     rec.dispatcher = new RemoteInputDispatcher({
       cdp: managed.cdp,
-      redactor: managed.redactor,
+      redactor: managed.activeTabRedactor,
     });
     this.armLeaseTimer(rec);
 
@@ -557,6 +565,142 @@ export class OwnerTakeoverManager {
   }
 
   /**
+   * Rebinds the active takeover `RemoteInputDispatcher` when the session's active tab changes
+   * (working in BOTH `active` AND `grace_disconnected` takeover states).
+   */
+  public async onActiveTabChanged(
+    sessionId: SessionId,
+    newCdp: CdpSessionTransport,
+    newTabRedactor: RedactorGuard,
+  ): Promise<void> {
+    const rec = this.records.get(sessionId);
+    if (!rec || (rec.status !== 'active' && rec.status !== 'grace_disconnected')) {
+      return;
+    }
+
+    if (rec.continuousTimer !== null) {
+      clearTimeout(rec.continuousTimer);
+      rec.continuousTimer = null;
+    }
+    rec.pendingContinuous = null;
+
+    const prevDispatcher = rec.dispatcher;
+    if (prevDispatcher) {
+      await prevDispatcher.releaseAllHeld().catch(() => undefined);
+    }
+
+    if (rec.status !== 'active' && rec.status !== 'grace_disconnected') {
+      return;
+    }
+    rec.dispatcher = new RemoteInputDispatcher({
+      cdp: newCdp,
+      redactor: newTabRedactor,
+    });
+  }
+
+  /**
+   * Enqueues a validated WS takeover tab mutation (`tab.new`, `tab.switch`, `tab.close`)
+   * onto the per-session `discreteQueue` so tab mutations and subsequent inputs (e.g.
+   * `tab.new` -> `input.navigate`) execute in strict FIFO order without races.
+   */
+  public async handleTabAction(params: {
+    sessionId: SessionId;
+    clientId: string;
+    leaseId: string;
+    controlEpoch: number;
+    action:
+      | { kind: 'new'; url?: string; activate?: boolean }
+      | { kind: 'switch'; tabId: TabId }
+      | { kind: 'close'; tabId: TabId };
+  }): Promise<void> {
+    const rec = this.records.get(params.sessionId);
+    if (
+      !rec ||
+      rec.status !== 'active' ||
+      rec.holderClientId !== params.clientId ||
+      rec.leaseId !== params.leaseId
+    ) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Rejected tab action for session '${params.sessionId}': lease not held`,
+        { details: { reason: 'lease_not_held' } },
+      );
+    }
+    if (rec.controlEpoch !== params.controlEpoch) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Rejected tab action for session '${params.sessionId}': stale controlEpoch`,
+        { details: { reason: 'stale_epoch' } },
+      );
+    }
+
+    const managed = this.requireActiveSession(params.sessionId);
+    if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+      throw new OwnerPlaneError(
+        'keeper_fill_active',
+        `Cannot mutate tabs on session '${params.sessionId}' while keeper_fill is active`,
+        { retryable: true },
+      );
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      this.enqueueDiscrete(
+        rec,
+        async () => {
+          try {
+            if (
+              rec.status !== 'active' ||
+              rec.holderClientId !== params.clientId ||
+              rec.leaseId !== params.leaseId
+            ) {
+              throw new OwnerPlaneError(
+                'forbidden',
+                `Rejected queued tab action for session '${params.sessionId}': lease no longer held`,
+                { details: { reason: 'lease_not_held' } },
+              );
+            }
+            if (rec.controlEpoch !== params.controlEpoch) {
+              throw new OwnerPlaneError(
+                'forbidden',
+                `Rejected queued tab action for session '${params.sessionId}': stale controlEpoch`,
+                { details: { reason: 'stale_epoch' } },
+              );
+            }
+            const currentManaged = this.requireActiveSession(params.sessionId);
+            if (
+              currentManaged.lock.isNonPreemptibleActive() ||
+              currentManaged.state === 'keeper_fill'
+            ) {
+              throw new OwnerPlaneError(
+                'keeper_fill_active',
+                `Cannot mutate tabs on session '${params.sessionId}' while keeper_fill is active`,
+                { retryable: true },
+              );
+            }
+
+            if (params.action.kind === 'new') {
+              await this.sessionManager.openTab(params.sessionId, {
+                ...(params.action.url !== undefined ? { url: params.action.url } : {}),
+                ...(params.action.activate !== undefined ? { activate: params.action.activate } : {}),
+              });
+            } else if (params.action.kind === 'switch') {
+              await this.sessionManager.activateTab(params.sessionId, params.action.tabId);
+            } else {
+              await this.sessionManager.closeTab(params.sessionId, params.action.tabId);
+            }
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        },
+        (cancelErr) => {
+          reject(cancelErr);
+        },
+      );
+    });
+  }
+
+  /**
    * Routes a validated remote input event into either the continuous drop-oldest 120 Hz
    * bucket (`mouseMoved`/`mouseWheel`) or the discrete guaranteed-order FIFO bucket.
    */
@@ -572,18 +716,24 @@ export class OwnerTakeoverManager {
       !rec ||
       rec.status !== 'active' ||
       rec.holderClientId !== params.clientId ||
-      rec.leaseId !== params.leaseId ||
-      rec.controlEpoch !== params.controlEpoch
+      rec.leaseId !== params.leaseId
     ) {
       throw new OwnerPlaneError(
         'forbidden',
-        `Rejected remote input for session '${params.sessionId}': leaseId or controlEpoch mismatch`,
+        `Rejected remote input for session '${params.sessionId}': leaseId mismatch`,
+        { details: { reason: 'lease_not_held' } },
+      );
+    }
+    if (rec.controlEpoch !== params.controlEpoch) {
+      throw new OwnerPlaneError(
+        'forbidden',
+        `Rejected remote input for session '${params.sessionId}': controlEpoch mismatch`,
+        { details: { reason: 'stale_epoch' } },
       );
     }
 
     const managed = this.requireActiveSession(params.sessionId);
-    const dispatcher = rec.dispatcher;
-    if (!dispatcher) {
+    if (!rec.dispatcher) {
       throw new OwnerPlaneError('internal_error', 'Takeover dispatcher unavailable');
     }
 
@@ -595,7 +745,7 @@ export class OwnerTakeoverManager {
       (event.action === 'mouseMoved' || event.action === 'mouseWheel')
     ) {
       rec.pendingContinuous = event;
-      this.scheduleContinuousFlush(rec, managed, dispatcher);
+      this.scheduleContinuousFlush(rec, managed);
       return;
     }
 
@@ -605,9 +755,15 @@ export class OwnerTakeoverManager {
         return;
       }
 
+      const currentManaged = this.sessionManager.getSession(params.sessionId);
+      const dispatcher = rec.dispatcher;
+      if (!currentManaged || !dispatcher) {
+        return;
+      }
+
       switch (event.kind) {
         case 'mouse': {
-          const result = await dispatcher.dispatchMouse(event, managed.viewport);
+          const result = await dispatcher.dispatchMouse(event, currentManaged.viewport);
           if (result.selectOpened && rec.holderClientId) {
             this.onSelectOpened?.(rec.holderClientId, {
               sessionId: params.sessionId,
@@ -642,17 +798,31 @@ export class OwnerTakeoverManager {
           break;
         }
         case 'navigate': {
-          const wc = managed.window.webContents;
+          const wc = currentManaged.window.webContents;
           if (wc.isDestroyed()) {
             return;
           }
           if (event.action === 'back') {
-            if (!wc.canGoBack || wc.canGoBack()) {
-              wc.goBack?.();
+            const canBack = wc.navigationHistory
+              ? wc.navigationHistory.canGoBack()
+              : !wc.canGoBack || wc.canGoBack();
+            if (canBack) {
+              if (wc.navigationHistory?.goBack) {
+                wc.navigationHistory.goBack();
+              } else {
+                wc.goBack?.();
+              }
             }
           } else if (event.action === 'forward') {
-            if (!wc.canGoForward || wc.canGoForward()) {
-              wc.goForward?.();
+            const canFwd = wc.navigationHistory
+              ? wc.navigationHistory.canGoForward()
+              : !wc.canGoForward || wc.canGoForward();
+            if (canFwd) {
+              if (wc.navigationHistory?.goForward) {
+                wc.navigationHistory.goForward();
+              } else {
+                wc.goForward?.();
+              }
             }
           } else if (event.action === 'reload') {
             wc.reload?.();
@@ -677,7 +847,6 @@ export class OwnerTakeoverManager {
   private scheduleContinuousFlush(
     rec: SessionTakeoverRecord,
     managed: ManagedAgentSession,
-    dispatcher: RemoteInputDispatcher,
   ): void {
     if (rec.continuousTimer !== null) {
       return;
@@ -689,7 +858,8 @@ export class OwnerTakeoverManager {
       rec.continuousTimer = null;
       const next = rec.pendingContinuous;
       rec.pendingContinuous = null;
-      if (!next || rec.status !== 'active') {
+      const dispatcher = rec.dispatcher;
+      if (!next || rec.status !== 'active' || !dispatcher) {
         return;
       }
       rec.lastContinuousDispatchedMs = this.now();
@@ -703,8 +873,12 @@ export class OwnerTakeoverManager {
     }
   }
 
-  private enqueueDiscrete(rec: SessionTakeoverRecord, task: () => Promise<void>): void {
-    rec.discreteQueue.push(task);
+  private enqueueDiscrete(
+    rec: SessionTakeoverRecord,
+    run: () => Promise<void>,
+    onCancel?: (err: Error) => void,
+  ): void {
+    rec.discreteQueue.push({ run, onCancel });
     if (rec.discreteDraining) {
       return;
     }
@@ -715,7 +889,7 @@ export class OwnerTakeoverManager {
           const next = rec.discreteQueue.shift();
           if (!next) continue;
           try {
-            await next();
+            await next.run();
           } catch {
             // Isolate individual input dispatch errors so subsequent discrete inputs still execute.
           }
@@ -850,7 +1024,17 @@ export class OwnerTakeoverManager {
       clearTimeout(rec.continuousTimer);
       rec.continuousTimer = null;
     }
-    rec.discreteQueue.length = 0;
+    if (rec.discreteQueue.length > 0) {
+      const drained = rec.discreteQueue.splice(0, rec.discreteQueue.length);
+      const cancelErr = new OwnerPlaneError(
+        'forbidden',
+        `Takeover ended before queued tab action executed on session '${rec.sessionId}'`,
+        { details: { reason: 'lease_not_held' } },
+      );
+      for (const item of drained) {
+        item.onCancel?.(cancelErr);
+      }
+    }
   }
 
   private getOrCreateRecord(sessionId: SessionId): SessionTakeoverRecord {

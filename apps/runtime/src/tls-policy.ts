@@ -16,6 +16,7 @@ import {
   type PendingTlsApproval,
   type SessionId,
   type Sha256Hex,
+  type TabId,
   type TlsPinDecision,
   type TlsPinScope,
 } from '@fish/protocol';
@@ -1098,14 +1099,27 @@ export class PendingNavigationTracker {
   resolveForVerifyProc(
     request: CertificateVerifyProcRequest,
     now = Date.now(),
-  ): { origin: HttpsOrigin; url: string; isMainFrame: boolean } {
+  ): { origin: HttpsOrigin; url: string; isMainFrame: boolean; webContentsId?: number } {
     if (request.url) {
       const explicitOrigin = extractHttpsOriginFromUrl(request.url);
       if (explicitOrigin) {
+        const hostname = canonicalizeHostForLookup(request.hostname);
+        const entries = (this.byHostname.get(hostname) ?? []).filter(
+          (entry) => now - entry.timestamp <= this.maxAgeMs,
+        );
+        let matchedWcId: number | undefined;
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+          const entry = entries[i]!;
+          if (entry.url === request.url || entry.origin === explicitOrigin) {
+            matchedWcId = entry.webContentsId;
+            break;
+          }
+        }
         return {
           origin: explicitOrigin,
           url: request.url,
           isMainFrame: request.isMainFrame === true,
+          ...(matchedWcId !== undefined ? { webContentsId: matchedWcId } : {}),
         };
       }
     }
@@ -1148,6 +1162,7 @@ export class PendingNavigationTracker {
         url: chosen.url,
         isMainFrame:
           request.isMainFrame !== undefined ? request.isMainFrame : chosen.isMainFrame,
+        ...(chosen.webContentsId !== undefined ? { webContentsId: chosen.webContentsId } : {}),
       };
     }
 
@@ -1436,6 +1451,39 @@ export class LanTlsPinStore {
     return purged;
   }
 
+  /**
+   * Purges all pending TLS approvals belonging to `(sessionId, tabId)` (called on `closeTab`)
+   * and returns the purged approvals so callers can broadcast `tls.resolved`.
+   */
+  purgePendingApprovalsForTab(sessionId: SessionId, tabId: TabId): PendingTlsApproval[] {
+    const purged: PendingTlsApproval[] = [];
+    for (const [approvalId, approval] of this.pendingApprovals.entries()) {
+      if (approval.sessionId === sessionId && approval.tabId === tabId) {
+        this.pendingApprovals.delete(approvalId);
+        purged.push(approval);
+      }
+    }
+    return purged;
+  }
+
+  hasPendingApprovalsForTab(sessionId: SessionId, tabId: TabId): boolean {
+    for (const approval of this.pendingApprovals.values()) {
+      if (approval.sessionId === sessionId && approval.tabId === tabId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasPendingApprovalsForSession(sessionId: SessionId): boolean {
+    for (const approval of this.pendingApprovals.values()) {
+      if (approval.sessionId === sessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async resolvePendingApproval(
     rawDecision: TlsPinDecision,
   ): Promise<{ approval: PendingTlsApproval; pin: LanTlsPin | null }> {
@@ -1467,6 +1515,10 @@ export class LanTlsPinStore {
 
 export interface CertificateVerifyProcOptions {
   sessionId: SessionId;
+  /** Optional explicit tabId bound to a per-tab `certificate-error` handler. */
+  tabId?: TabId;
+  /** Optional resolver mapping correlated `webContentsId` -> `tabId` inside session-level `verifyProc`. */
+  resolveTabIdForWebContents?: (webContentsId: number | undefined) => TabId | undefined;
   session: SessionLike;
   pinStore: LanTlsPinStore;
   navigationTracker: PendingNavigationTracker;
@@ -1684,24 +1736,42 @@ export function createCertificateVerifyProc(
       // 8. Unpinned LAN cert failed verification: fail closed, raise PendingTlsApproval ONLY on mainFrame.
       if (request.errorCode !== 0) {
         if (correlated.isMainFrame) {
-          const approval = pinStore.registerPendingApproval({
-            approvalId: `tls_${crypto.randomBytes(12).toString('hex')}`,
-            sessionId,
-            origin: correlated.origin,
-            url: correlated.url,
-            resolvedPrivateIp: verified.resolvedPrivateIp,
-            leafSha256: certMeta.leafSha256,
-            subject: certMeta.subject || request.certificate.subjectName || request.hostname,
-            issuer: certMeta.issuer || request.certificate.issuerName || '',
-            validFrom: certMeta.validFrom,
-            validTo: certMeta.validTo,
-            errorCode: request.errorCode,
-            errorDescription: request.verificationResult || `ERR_CERT_${request.errorCode}`,
-            isSelfSigned: certMeta.isSelfSigned,
-            sanList: certMeta.sanList,
-            requestedAt: new Date(now()).toISOString(),
-          });
-          onPendingTlsApproval?.(approval);
+          const resolvedTabId =
+            options.resolveTabIdForWebContents?.(correlated.webContentsId) ?? options.tabId;
+          const existingPending = pinStore
+            .listPendingApprovals()
+            .find(
+              (p) =>
+                p.sessionId === sessionId &&
+                p.origin === correlated.origin &&
+                p.leafSha256 === certMeta.leafSha256 &&
+                (p.tabId === resolvedTabId || p.tabId === undefined || resolvedTabId === undefined),
+            );
+          if (existingPending) {
+            if (existingPending.tabId === undefined && resolvedTabId !== undefined) {
+              pinStore.registerPendingApproval({ ...existingPending, tabId: resolvedTabId });
+            }
+          } else {
+            const approval = pinStore.registerPendingApproval({
+              approvalId: `tls_${crypto.randomBytes(12).toString('hex')}`,
+              sessionId,
+              ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
+              origin: correlated.origin,
+              url: correlated.url,
+              resolvedPrivateIp: verified.resolvedPrivateIp,
+              leafSha256: certMeta.leafSha256,
+              subject: certMeta.subject || request.certificate.subjectName || request.hostname,
+              issuer: certMeta.issuer || request.certificate.issuerName || '',
+              validFrom: certMeta.validFrom,
+              validTo: certMeta.validTo,
+              errorCode: request.errorCode,
+              errorDescription: request.verificationResult || `ERR_CERT_${request.errorCode}`,
+              isSelfSigned: certMeta.isSelfSigned,
+              sanList: certMeta.sanList,
+              requestedAt: new Date(now()).toISOString(),
+            });
+            onPendingTlsApproval?.(approval);
+          }
         }
         // When paired with `webContents.on('certificate-error')`, defer (`-3`) so Chromium's
         // CachingCertVerifier caches Chromium's real cert error (not sticky `-2`) and invokes
@@ -1904,18 +1974,25 @@ export function createCertificateErrorHandler(
 
       // Unpinned or revoked LAN cert strictly on https: mainFrame: raise PendingTlsApproval if not already pending.
       if (isHttpsMainFrame) {
+        const tabId = options.tabId;
         const existingPending = pinStore
           .listPendingApprovals()
-          .some(
+          .find(
             (p) =>
               p.sessionId === sessionId &&
               p.origin === origin &&
-              p.leafSha256 === certMeta.leafSha256,
+              p.leafSha256 === certMeta.leafSha256 &&
+              (p.tabId === tabId || p.tabId === undefined),
           );
-        if (!existingPending) {
+        if (existingPending) {
+          if (existingPending.tabId === undefined && tabId !== undefined) {
+            pinStore.registerPendingApproval({ ...existingPending, tabId });
+          }
+        } else {
           const approval = pinStore.registerPendingApproval({
             approvalId: `tls_${crypto.randomBytes(12).toString('hex')}`,
             sessionId,
+            ...(tabId !== undefined ? { tabId } : {}),
             origin,
             url,
             resolvedPrivateIp: verified.resolvedPrivateIp,
@@ -2006,7 +2083,7 @@ function resolveBlockedControlHosts(options: {
   return hosts;
 }
 
-function isTargetPrivateOrLan(
+export function isTargetPrivateOrLan(
   parsedUrl: URL,
   pinStore?: LanTlsPinStore,
   classification?: LanClassificationOptions,
@@ -2091,7 +2168,7 @@ export function isVerifiedLanTarget(
   return false;
 }
 
-function isInitiatorPublicOrigin(
+export function isInitiatorPublicOrigin(
   initiatorRaw: string | undefined,
   pinStore?: LanTlsPinStore,
   classification?: LanClassificationOptions,

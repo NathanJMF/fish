@@ -9,10 +9,13 @@ import {
   OWNER_WS_SUBPROTOCOL,
   OwnerErrorCodeSchema,
   OwnerErrorSchema,
+  OwnerNavigateRequestSchema,
   OwnerSessionCreateRequestSchema,
   OwnerSessionPauseRequestSchema,
+  OwnerTabCreateRequestSchema,
   OwnerTokenCreateRequestSchema,
   SessionIdSchema,
+  TabIdSchema,
   TlsPinDecisionSchema,
   type ActivityEvent,
   type AdblockPolicyUpdate,
@@ -22,14 +25,22 @@ import {
   type LanTlsPin,
   type OwnerError,
   type OwnerErrorCode,
+  type OwnerNavigateRequest,
+  type OwnerNavigateResponse,
   type OwnerNodeInfo,
   type OwnerSessionCreateRequest,
+  type OwnerTabActivateResponse,
+  type OwnerTabCloseResponse,
+  type OwnerTabCreateRequest,
+  type OwnerTabCreateResponse,
+  type OwnerTabListResponse,
   type OwnerTokenCreateRequest,
   type OwnerTokenCreateResponse,
   type OwnerTokenInfo,
   type PendingTlsApproval,
   type SessionId,
   type SessionSummary,
+  type TabId,
   type TlsPinDecision,
 } from '@fish/protocol';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -157,6 +168,10 @@ const UPPERCASE_OWNER_ERROR_MAP: Readonly<Record<string, OwnerErrorCode>> = {
   SESSION_CLOSED: 'session_closed',
   INVALID_INPUT: 'invalid_input',
   NOT_FOUND: 'not_found',
+  RATE_LIMITED: 'rate_limited',
+  SESSION_POOL_LIMIT: 'rate_limited',
+  SESSION_LIMIT_REACHED: 'rate_limited',
+  TAB_LIMIT_REACHED: 'rate_limited',
 };
 
 export function normalizeOwnerBackendError(err: unknown): OwnerPlaneError {
@@ -198,12 +213,40 @@ export function normalizeOwnerBackendError(err: unknown): OwnerPlaneError {
 
     const retryable = typeof candidate.retryable === 'boolean' ? candidate.retryable : undefined;
 
+    if (candidate.name === 'SessionPoolLimitError') {
+      const reason =
+        details?.reason === 'tab_limit_reached' || details?.reason === 'session_limit_reached'
+          ? details.reason
+          : /tab/i.test(message)
+            ? 'tab_limit_reached'
+            : 'session_limit_reached';
+      return new OwnerPlaneError('rate_limited', message, {
+        httpStatus: 429,
+        retryable: true,
+        details: { ...(details ?? {}), reason },
+      });
+    }
+
     if (typeof candidate.code === 'string') {
+      const upperCode = candidate.code.toUpperCase();
+      if (upperCode === 'TAB_LIMIT_REACHED' || upperCode === 'SESSION_LIMIT_REACHED' || upperCode === 'SESSION_POOL_LIMIT') {
+        const reason =
+          details?.reason === 'tab_limit_reached' || details?.reason === 'session_limit_reached'
+            ? details.reason
+            : upperCode === 'TAB_LIMIT_REACHED' || /tab/i.test(message)
+              ? 'tab_limit_reached'
+              : 'session_limit_reached';
+        return new OwnerPlaneError('rate_limited', message, {
+          httpStatus: 429,
+          retryable: true,
+          details: { ...(details ?? {}), reason },
+        });
+      }
       const direct = OwnerErrorCodeSchema.safeParse(candidate.code);
       if (direct.success) {
         return new OwnerPlaneError(direct.data, message, { retryable, details });
       }
-      const mapped = UPPERCASE_OWNER_ERROR_MAP[candidate.code.toUpperCase()];
+      const mapped = UPPERCASE_OWNER_ERROR_MAP[upperCode];
       if (mapped) {
         return new OwnerPlaneError(mapped, message, { retryable, details });
       }
@@ -249,6 +292,30 @@ export interface OwnerPlaneBackend {
     sessionId: SessionId,
     auth: OwnerAuthContext,
   ): Promise<SessionSummary> | SessionSummary;
+  listTabs?(
+    sessionId: SessionId,
+    auth: OwnerAuthContext,
+  ): Promise<OwnerTabListResponse> | OwnerTabListResponse;
+  openTab?(
+    sessionId: SessionId,
+    input: OwnerTabCreateRequest,
+    auth: OwnerAuthContext,
+  ): Promise<OwnerTabCreateResponse> | OwnerTabCreateResponse;
+  activateTab?(
+    sessionId: SessionId,
+    tabId: TabId,
+    auth: OwnerAuthContext,
+  ): Promise<OwnerTabActivateResponse> | OwnerTabActivateResponse;
+  closeTab?(
+    sessionId: SessionId,
+    tabId: TabId,
+    auth: OwnerAuthContext,
+  ): Promise<OwnerTabCloseResponse> | OwnerTabCloseResponse;
+  navigateSession?(
+    sessionId: SessionId,
+    input: OwnerNavigateRequest,
+    auth: OwnerAuthContext,
+  ): Promise<OwnerNavigateResponse> | OwnerNavigateResponse;
   listTlsPins(auth: OwnerAuthContext): Promise<LanTlsPin[]> | LanTlsPin[];
   listPendingTlsApprovals(
     auth: OwnerAuthContext,
@@ -841,6 +908,235 @@ export function createOwnerPlaneServer(options: OwnerPlaneServerOptions): OwnerP
         }
         const session = await options.backend.resumeSession(sessionIdParsed.data, auth);
         sendJson(res, 200, { session });
+        return;
+      }
+
+      // 4b. POST /api/v1/owner/sessions/:sessionId/tabs/:tabId/activate
+      const tabActivateMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs\/([^/]+)\/activate$/.exec(
+        pathname,
+      );
+      if (tabActivateMatch && tabActivateMatch[1] && tabActivateMatch[2]) {
+        if (method !== 'POST') {
+          sendOwnerError(res, 405, { code: 'invalid_input', message: 'Use POST', retryable: false });
+          return;
+        }
+        let rawSessionId: string;
+        let rawTabId: string;
+        try {
+          rawSessionId = decodeURIComponent(tabActivateMatch[1]);
+          rawTabId = decodeURIComponent(tabActivateMatch[2]);
+        } catch {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Malformed URL-encoded sessionId or tabId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        const sessionIdParsed = SessionIdSchema.safeParse(rawSessionId);
+        const tabIdParsed = TabIdSchema.safeParse(rawTabId);
+        if (!sessionIdParsed.success || !tabIdParsed.success) {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: !sessionIdParsed.success ? 'Invalid sessionId parameter' : 'Invalid tabId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        if (!options.backend.activateTab) {
+          sendOwnerError(res, 501, {
+            code: 'internal_error',
+            message: 'Multi-tab activation is not implemented by this Owner backend',
+            retryable: false,
+          });
+          return;
+        }
+        const result = await options.backend.activateTab(
+          sessionIdParsed.data,
+          tabIdParsed.data,
+          auth,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 4c. DELETE /api/v1/owner/sessions/:sessionId/tabs/:tabId
+      const tabItemMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs\/([^/]+)$/.exec(pathname);
+      if (tabItemMatch && tabItemMatch[1] && tabItemMatch[2]) {
+        if (method !== 'DELETE') {
+          sendOwnerError(res, 405, {
+            code: 'invalid_input',
+            message: 'Use DELETE',
+            retryable: false,
+          });
+          return;
+        }
+        let rawSessionId: string;
+        let rawTabId: string;
+        try {
+          rawSessionId = decodeURIComponent(tabItemMatch[1]);
+          rawTabId = decodeURIComponent(tabItemMatch[2]);
+        } catch {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Malformed URL-encoded sessionId or tabId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        const sessionIdParsed = SessionIdSchema.safeParse(rawSessionId);
+        const tabIdParsed = TabIdSchema.safeParse(rawTabId);
+        if (!sessionIdParsed.success || !tabIdParsed.success) {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: !sessionIdParsed.success ? 'Invalid sessionId parameter' : 'Invalid tabId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        if (!options.backend.closeTab) {
+          sendOwnerError(res, 501, {
+            code: 'internal_error',
+            message: 'Multi-tab close is not implemented by this Owner backend',
+            retryable: false,
+          });
+          return;
+        }
+        const result = await options.backend.closeTab(sessionIdParsed.data, tabIdParsed.data, auth);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 4d. GET & POST /api/v1/owner/sessions/:sessionId/tabs
+      const tabsCollectionMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs$/.exec(pathname);
+      if (tabsCollectionMatch && tabsCollectionMatch[1]) {
+        let rawSessionId: string;
+        try {
+          rawSessionId = decodeURIComponent(tabsCollectionMatch[1]);
+        } catch {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Malformed URL-encoded sessionId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        const sessionIdParsed = SessionIdSchema.safeParse(rawSessionId);
+        if (!sessionIdParsed.success) {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Invalid sessionId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        if (method === 'GET') {
+          if (!options.backend.listTabs) {
+            sendOwnerError(res, 501, {
+              code: 'internal_error',
+              message: 'Multi-tab listing is not implemented by this Owner backend',
+              retryable: false,
+            });
+            return;
+          }
+          const result = await options.backend.listTabs(sessionIdParsed.data, auth);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST') {
+          if (!options.backend.openTab) {
+            sendOwnerError(res, 501, {
+              code: 'internal_error',
+              message: 'Multi-tab creation is not implemented by this Owner backend',
+              retryable: false,
+            });
+            return;
+          }
+          const bodyRes = await validateJsonBodyMiddleware(req, res, false);
+          if (!bodyRes.ok) {
+            return;
+          }
+          const parsed = OwnerTabCreateRequestSchema.safeParse(bodyRes.body);
+          if (!parsed.success) {
+            sendOwnerError(res, 400, {
+              code: 'invalid_input',
+              message: parsed.error.issues
+                .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
+                .join('; '),
+              retryable: false,
+              details: { issues: parsed.error.issues },
+            });
+            return;
+          }
+          const result = await options.backend.openTab(sessionIdParsed.data, parsed.data, auth);
+          sendJson(res, 201, result);
+          return;
+        }
+        sendOwnerError(res, 405, {
+          code: 'invalid_input',
+          message: 'Use GET or POST',
+          retryable: false,
+        });
+        return;
+      }
+
+      // 4e. POST /api/v1/owner/sessions/:sessionId/navigate
+      const navigateMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/navigate$/.exec(pathname);
+      if (navigateMatch && navigateMatch[1]) {
+        if (method !== 'POST') {
+          sendOwnerError(res, 405, { code: 'invalid_input', message: 'Use POST', retryable: false });
+          return;
+        }
+        let rawSessionId: string;
+        try {
+          rawSessionId = decodeURIComponent(navigateMatch[1]);
+        } catch {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Malformed URL-encoded sessionId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        const sessionIdParsed = SessionIdSchema.safeParse(rawSessionId);
+        if (!sessionIdParsed.success) {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: 'Invalid sessionId parameter',
+            retryable: false,
+          });
+          return;
+        }
+        if (!options.backend.navigateSession) {
+          sendOwnerError(res, 501, {
+            code: 'internal_error',
+            message: 'Session navigation is not implemented by this Owner backend',
+            retryable: false,
+          });
+          return;
+        }
+        const bodyRes = await validateJsonBodyMiddleware(req, res, true);
+        if (!bodyRes.ok) {
+          return;
+        }
+        const parsed = OwnerNavigateRequestSchema.safeParse(bodyRes.body);
+        if (!parsed.success) {
+          sendOwnerError(res, 400, {
+            code: 'invalid_input',
+            message: parsed.error.issues
+              .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
+              .join('; '),
+            retryable: false,
+            details: { issues: parsed.error.issues },
+          });
+          return;
+        }
+        const result = await options.backend.navigateSession(
+          sessionIdParsed.data,
+          parsed.data,
+          auth,
+        );
+        sendJson(res, 200, result);
         return;
       }
 

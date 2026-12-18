@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CliUsageError,
+  OwnerClient,
   OwnerTlsPinMismatchError,
   parseCliArgs,
   requestOwnerPlane,
@@ -383,6 +384,52 @@ describe('@fish/cli argument parsing & config resolution', () => {
     expect(parseCliArgs(['--url', 'http://127.0.0.1:17420', 'mcp'])).toEqual({
       kind: 'mcp',
       urlOverride: 'http://127.0.0.1:17420',
+    });
+
+    expect(parseCliArgs(['tabs', 'sess_1'])).toEqual({
+      kind: 'tool',
+      toolName: 'browser_tabs',
+      args: { sessionId: 'sess_1' },
+      jsonOutput: false,
+      urlOverride: undefined,
+    });
+
+    expect(parseCliArgs(['tab-new', 'sess_1', 'https://example.com/2', '--no-activate', '--json'])).toEqual({
+      kind: 'tool',
+      toolName: 'browser_tab_new',
+      args: { sessionId: 'sess_1', url: 'https://example.com/2', activate: false },
+      jsonOutput: true,
+      urlOverride: undefined,
+    });
+
+    expect(parseCliArgs(['tab-new', 'sess_1'])).toEqual({
+      kind: 'tool',
+      toolName: 'browser_tab_new',
+      args: { sessionId: 'sess_1' },
+      jsonOutput: false,
+      urlOverride: undefined,
+    });
+
+    expect(parseCliArgs(['tab-switch', 'sess_1', 'tab_abc'])).toEqual({
+      kind: 'tool',
+      toolName: 'browser_tab_switch',
+      args: { sessionId: 'sess_1', tabId: 'tab_abc' },
+      jsonOutput: false,
+      urlOverride: undefined,
+    });
+
+    expect(parseCliArgs(['tab-close', 'sess_1', 'tab_abc', '--json'])).toEqual({
+      kind: 'tool',
+      toolName: 'browser_tab_close',
+      args: { sessionId: 'sess_1', tabId: 'tab_abc' },
+      jsonOutput: true,
+      urlOverride: undefined,
+    });
+
+    expect(parseCliArgs(['session', 'tabs', 'sess_1', '--json'])).toMatchObject({
+      kind: 'owner',
+      action: { op: 'session_tabs', sessionId: 'sess_1' },
+      jsonOutput: true,
     });
   });
 
@@ -1460,5 +1507,123 @@ describe('@fish/cli live Owner Plane TLS 1.3 admin commands & leaf SHA-256 pinni
     expect(code).toBe(1);
     expect(err.readText()).toContain('failed to contact Fish Owner Plane');
     expect(ownerRequests).toHaveLength(0);
+  });
+
+  it('executes Agent Plane tabs/tab-new/tab-switch/tab-close and Owner Plane session tabs + OwnerClient.listTabs', async () => {
+    const nowIso = new Date().toISOString();
+    const tab1 = {
+      tabId: 'tab_a1',
+      index: 0,
+      title: 'Home',
+      url: 'https://example.com/',
+      origin: 'https://example.com',
+      active: true,
+      loading: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const tab2 = {
+      tabId: 'tab_b2',
+      index: 1,
+      title: 'Docs',
+      url: 'https://example.com/docs',
+      origin: 'https://example.com',
+      active: false,
+      loading: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      calls.push({ url, body });
+
+      if (url.endsWith('/api/v1/tools/browser_tabs')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { sessionId: 'sess_1', activeTabId: 'tab_a1', tabs: [tab1, tab2] } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/tools/browser_tab_new')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sessionId: 'sess_1', tab: tab2, activeTabId: 'tab_a1', tabs: [tab1, tab2], ariaEpoch: 2, controlEpoch: 0 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/tools/browser_tab_switch')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sessionId: 'sess_1', tab: { ...tab2, active: true }, activeTabId: 'tab_b2', tabs: [tab1, { ...tab2, active: true }], ariaEpoch: 3, controlEpoch: 0 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/tools/browser_tab_close')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sessionId: 'sess_1', closedTabId: 'tab_b2', activeTabId: 'tab_a1', tabs: [tab1], ariaEpoch: 4, controlEpoch: 0 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: false, error: { code: 'not_found', message: 'nope' } }), { status: 404 });
+    };
+
+    const env = { FISH_URL: 'http://127.0.0.1:17420', FISH_TOKEN: `ftk_${'a'.repeat(64)}` };
+
+    const outTabs = createBufferStream();
+    expect(await runCli(['tabs', 'sess_1'], { env, fetchImpl: mockFetch, stdout: outTabs.stream, stderr: createBufferStream().stream })).toBe(0);
+    expect(outTabs.readText()).toContain('*[0] tab_a1');
+    expect(outTabs.readText()).toContain(' [1] tab_b2');
+
+    const outNew = createBufferStream();
+    expect(await runCli(['tab-new', 'sess_1', 'https://example.com/docs', '--no-activate'], { env, fetchImpl: mockFetch, stdout: outNew.stream, stderr: createBufferStream().stream })).toBe(0);
+    expect(outNew.readText()).toContain('tab=tab_b2');
+
+    const outSwitch = createBufferStream();
+    expect(await runCli(['tab-switch', 'sess_1', 'tab_b2'], { env, fetchImpl: mockFetch, stdout: outSwitch.stream, stderr: createBufferStream().stream })).toBe(0);
+    expect(outSwitch.readText()).toContain('active=tab_b2');
+
+    const outClose = createBufferStream();
+    expect(await runCli(['tab-close', 'sess_1', 'tab_b2', '--json'], { env, fetchImpl: mockFetch, stdout: outClose.stream, stderr: createBufferStream().stream })).toBe(0);
+    expect(JSON.parse(outClose.readText())).toMatchObject({ closedTabId: 'tab_b2', activeTabId: 'tab_a1' });
+
+    // Owner Plane `fish session tabs <sessionId>` & `OwnerClient.listTabs`
+    const mockOwnerReq = async (_cfg: unknown, req: { method: string; path: string }) => {
+      expect(req.method).toBe('GET');
+      expect(req.path).toBe('/api/v1/owner/sessions/sess_1/tabs');
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        rawBody: JSON.stringify({ tabs: [tab1, tab2], activeTabId: 'tab_a1', controlEpoch: 1 }),
+      };
+    };
+
+    const outOwnerTabs = createBufferStream();
+    expect(
+      await runCli(['session', 'tabs', 'sess_1'], {
+        env: { FISH_OWNER_URL: 'https://127.0.0.1:17421', FISH_OWNER_TOKEN: `fown_${'b'.repeat(64)}` },
+        ownerRequestImpl: mockOwnerReq,
+        stdout: outOwnerTabs.stream,
+        stderr: createBufferStream().stream,
+      }),
+    ).toBe(0);
+    expect(outOwnerTabs.readText()).toContain('*[0] tab_a1');
+
+    const ownerClient = new OwnerClient(
+      { url: 'https://127.0.0.1:17421', token: `fown_${'b'.repeat(64)}` },
+      mockOwnerReq,
+    );
+    const listed = await ownerClient.listTabs('sess_1');
+    expect(listed.activeTabId).toBe('tab_a1');
+    expect(listed.tabs).toHaveLength(2);
   });
 });

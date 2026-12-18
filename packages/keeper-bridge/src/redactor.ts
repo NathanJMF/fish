@@ -623,18 +623,25 @@ function axNodeContainsSecret(axNode: CdpAXNode, redactor: SecretRedactor): bool
  * Session-scoped permanent zero-leak redaction & taint guard implementing `@fish/protocol`'s `RedactorGuard`.
  */
 export class SessionRedactorGuard implements RedactorGuard {
-  private secretTainted = false;
+  private readonly taintState: { tainted: boolean };
   private readonly redactor: SecretRedactor;
+  private readonly ownsRedactor: boolean;
   private readonly taintedNodeIds = new Set<number>();
   private readonly taintedNodes = new Map<string, TaintedNodeRecord>();
 
-  constructor(initialRedactor?: SecretRedactor, initialTainted = false) {
+  constructor(
+    initialRedactor?: SecretRedactor,
+    initialTainted: boolean | { tainted: boolean } = false,
+    ownsRedactor = true,
+  ) {
     this.redactor = initialRedactor ?? new SecretRedactor();
-    this.secretTainted = initialTainted;
+    this.taintState =
+      typeof initialTainted === 'boolean' ? { tainted: initialTainted } : initialTainted;
+    this.ownsRedactor = ownsRedactor;
   }
 
   public isSessionTainted(): boolean {
-    return this.secretTainted;
+    return this.taintState.tainted;
   }
 
   /**
@@ -642,7 +649,7 @@ export class SessionRedactorGuard implements RedactorGuard {
    * NEVER cleared on input unmount, hash navigation (`#/login -> #/dashboard`), reload, or close.
    */
   public markTainted(): void {
-    this.secretTainted = true;
+    this.taintState.tainted = true;
   }
 
   public registerSecret(secretBytes: Uint8Array, field: SecretField): void {
@@ -697,7 +704,7 @@ export class SessionRedactorGuard implements RedactorGuard {
   }
 
   public assertEvaluateAllowed(): void {
-    if (this.secretTainted) {
+    if (this.taintState.tainted) {
       throw new TaintedSessionError(
         'TAINTED_SESSION_EVALUATE_BLOCKED',
         'TAINTED_SESSION_EVALUATE_BLOCKED: browser_evaluate is permanently disabled for secret-tainted sessions',
@@ -717,7 +724,7 @@ export class SessionRedactorGuard implements RedactorGuard {
       return;
     }
 
-    if (!this.secretTainted) {
+    if (!this.taintState.tainted) {
       // Even if someone explicitly added a tainted node without markTainted(), guard targeted node actions
       if (
         normalized.backendNodeId !== undefined &&
@@ -1034,30 +1041,49 @@ export class SessionRedactorGuard implements RedactorGuard {
   }
 
   /**
-   * Creates a child guard for managed popups inheriting parent `secretTainted` and secret patterns.
+   * Creates a tab-scoped redactor guard that shares session-wide `secretTainted` state
+   * and `SecretRedactor` patterns with the parent guard while isolating `taintedNodeIds`,
+   * `taintedNodes`, `assertActionAllowed` node checks, `scrubNodeValue`, and
+   * `getRedactionRects(cdp)` strictly per tab.
+   *
+   * Calling `zeroize()` on a tab scope clears ONLY tab-local node sets, leaving shared
+   * `SecretRedactor` buffer zeroization exclusively to session-level `zeroize()`.
    */
-  public forkForChildSession(): SessionRedactorGuard {
-    return new SessionRedactorGuard(this.redactor.cloneForChild(), this.secretTainted);
+  public createTabScope(): SessionRedactorGuard {
+    return new SessionRedactorGuard(this.redactor, this.taintState, false);
   }
 
   /**
-   * Overwrites all retained secret buffers with 0 and clears pattern sets on session close.
+   * Creates a child guard for managed popups inheriting parent `secretTainted` and secret patterns.
+   */
+  public forkForChildSession(): SessionRedactorGuard {
+    return new SessionRedactorGuard(this.redactor.cloneForChild(), this.taintState.tainted, true);
+  }
+
+  /**
+   * Overwrites all retained secret buffers with 0 and clears pattern sets on session close
+   * (or clears only tab-local node sets on a tab scope).
    * Deliberately preserves `secretTainted` permanence.
    */
   public zeroize(): void {
+    if (!this.ownsRedactor) {
+      this.taintedNodeIds.clear();
+      this.taintedNodes.clear();
+      return;
+    }
     this.redactor.zeroize();
   }
 
   public toJSON(): Record<string, unknown> {
     return {
-      secretTainted: this.secretTainted,
+      secretTainted: this.taintState.tainted,
       taintedNodeCount: this.taintedNodeIds.size,
       registeredSecretCount: this.redactor.getRegisteredCount(),
     };
   }
 
   public [Symbol.for('nodejs.util.inspect.custom')](): string {
-    return `SessionRedactorGuard(secretTainted=${this.secretTainted}, taintedNodes=${this.taintedNodeIds.size})`;
+    return `SessionRedactorGuard(secretTainted=${this.taintState.tainted}, taintedNodes=${this.taintedNodeIds.size})`;
   }
 }
 

@@ -10,6 +10,8 @@ import {
   SessionIdSchema,
   SessionStateSchema,
   SessionSummarySchema,
+  TabIdSchema,
+  TabSummarySchema,
   type DialogType,
 } from './session.js';
 
@@ -401,6 +403,63 @@ export const BrowserUploadFileResponseSchema = z.object({
   controlEpoch: z.number().int().nonnegative(),
 });
 
+// 18. browser_tabs
+export const BrowserTabsRequestSchema = z.object({
+  sessionId: SessionIdSchema,
+});
+
+export const BrowserTabsResponseSchema = z.object({
+  sessionId: SessionIdSchema,
+  activeTabId: TabIdSchema,
+  tabs: z.array(TabSummarySchema),
+});
+
+// 19. browser_tab_new
+export const BrowserTabNewRequestSchema = z.object({
+  sessionId: SessionIdSchema,
+  url: AllowedNavigationUrlSchema.optional(),
+  activate: z.boolean().optional(),
+});
+
+export const BrowserTabNewResponseSchema = z.object({
+  sessionId: SessionIdSchema,
+  tab: TabSummarySchema,
+  activeTabId: TabIdSchema,
+  tabs: z.array(TabSummarySchema),
+  ariaEpoch: z.number().int().min(0),
+  controlEpoch: z.number().int().min(0),
+});
+
+// 20. browser_tab_switch
+export const BrowserTabSwitchRequestSchema = z.object({
+  sessionId: SessionIdSchema,
+  tabId: TabIdSchema,
+});
+
+export const BrowserTabSwitchResponseSchema = z.object({
+  sessionId: SessionIdSchema,
+  tab: TabSummarySchema,
+  activeTabId: TabIdSchema,
+  tabs: z.array(TabSummarySchema),
+  ariaEpoch: z.number().int().min(0),
+  controlEpoch: z.number().int().min(0),
+});
+
+// 21. browser_tab_close
+export const BrowserTabCloseRequestSchema = z.object({
+  sessionId: SessionIdSchema,
+  tabId: TabIdSchema,
+});
+
+export const BrowserTabCloseResponseSchema = z.object({
+  sessionId: SessionIdSchema,
+  closedTabId: TabIdSchema,
+  activeTabId: TabIdSchema,
+  tabs: z.array(TabSummarySchema),
+  ariaEpoch: z.number().int().min(0),
+  controlEpoch: z.number().int().min(0),
+});
+
 /**
  * Exhaustive list of compact MCP / Agent Plane tool names.
  */
@@ -422,6 +481,10 @@ export const ToolNameSchema = z.enum([
   'browser_ask_human',
   'browser_handle_dialog',
   'browser_upload_file',
+  'browser_tabs',
+  'browser_tab_new',
+  'browser_tab_switch',
+  'browser_tab_close',
 ]);
 
 export type ToolName = z.infer<typeof ToolNameSchema>;
@@ -498,6 +561,22 @@ export const TOOL_SCHEMAS = {
     request: BrowserUploadFileRequestSchema,
     response: BrowserUploadFileResponseSchema,
   },
+  browser_tabs: {
+    request: BrowserTabsRequestSchema,
+    response: BrowserTabsResponseSchema,
+  },
+  browser_tab_new: {
+    request: BrowserTabNewRequestSchema,
+    response: BrowserTabNewResponseSchema,
+  },
+  browser_tab_switch: {
+    request: BrowserTabSwitchRequestSchema,
+    response: BrowserTabSwitchResponseSchema,
+  },
+  browser_tab_close: {
+    request: BrowserTabCloseRequestSchema,
+    response: BrowserTabCloseResponseSchema,
+  },
 } as const;
 
 export type BrowserOpenRequest = z.infer<typeof BrowserOpenRequestSchema>;
@@ -534,6 +613,14 @@ export type BrowserHandleDialogRequest = z.infer<typeof BrowserHandleDialogReque
 export type BrowserHandleDialogResponse = z.infer<typeof BrowserHandleDialogResponseSchema>;
 export type BrowserUploadFileRequest = z.infer<typeof BrowserUploadFileRequestSchema>;
 export type BrowserUploadFileResponse = z.infer<typeof BrowserUploadFileResponseSchema>;
+export type BrowserTabsRequest = z.infer<typeof BrowserTabsRequestSchema>;
+export type BrowserTabsResponse = z.infer<typeof BrowserTabsResponseSchema>;
+export type BrowserTabNewRequest = z.infer<typeof BrowserTabNewRequestSchema>;
+export type BrowserTabNewResponse = z.infer<typeof BrowserTabNewResponseSchema>;
+export type BrowserTabSwitchRequest = z.infer<typeof BrowserTabSwitchRequestSchema>;
+export type BrowserTabSwitchResponse = z.infer<typeof BrowserTabSwitchResponseSchema>;
+export type BrowserTabCloseRequest = z.infer<typeof BrowserTabCloseRequestSchema>;
+export type BrowserTabCloseResponse = z.infer<typeof BrowserTabCloseResponseSchema>;
 
 export type ToolRequestMap = {
   [K in ToolName]: z.infer<(typeof TOOL_SCHEMAS)[K]['request']>;

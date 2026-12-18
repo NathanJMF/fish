@@ -1,8 +1,8 @@
 {
   "$comment": "Canonical @fish/protocol v1 contract vectors shared by Fish and Fishtank CI.",
-  "protocolVersion": "0.2.0",
+  "protocolVersion": "0.3.0",
   "ownerProtocolMajor": 1,
-  "ownerProtocolMinor": 0,
+  "ownerProtocolMinor": 1,
   "binaryFrames": {
     "valid": [
       {
@@ -137,6 +137,50 @@
           "scheme": "Basic",
           "url": "https://router.example.local/admin"
         }
+      },
+      {
+        "sessionId": "sess_multitab_03",
+        "title": "Example Docs",
+        "url": "https://docs.example.com/guide",
+        "origin": "https://docs.example.com",
+        "state": "idle",
+        "needsHumanReason": null,
+        "needsHumanMessage": null,
+        "secretTainted": false,
+        "controlEpoch": 4,
+        "ariaEpoch": 9,
+        "parentSessionId": null,
+        "createdAt": "2026-12-18T00:00:00.000Z",
+        "updatedAt": "2026-12-18T00:05:00.000Z",
+        "activeTabId": "tab_primary_01",
+        "tabs": [
+          {
+            "tabId": "tab_primary_01",
+            "index": 0,
+            "title": "Example Docs",
+            "url": "https://docs.example.com/guide",
+            "origin": "https://docs.example.com",
+            "active": true,
+            "loading": false,
+            "canGoBack": true,
+            "canGoForward": false,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:05:00.000Z"
+          },
+          {
+            "tabId": "tab_blank_02",
+            "index": 1,
+            "title": "New Tab",
+            "url": "about:blank",
+            "origin": null,
+            "active": false,
+            "loading": false,
+            "canGoBack": false,
+            "canGoForward": false,
+            "createdAt": "2026-12-18T00:04:00.000Z",
+            "updatedAt": "2026-12-18T00:04:00.000Z"
+          }
+        ]
       }
     ],
     "forwardCompatExtraFields": {
@@ -176,6 +220,19 @@
         "ariaEpoch": 0,
         "createdAt": "2026-12-18T00:00:00.000Z",
         "updatedAt": "2026-12-18T00:00:00.000Z"
+      },
+      {
+        "sessionId": "sess_bad_tab_id",
+        "title": "Bad Tab ID",
+        "url": "https://example.com/",
+        "origin": "https://example.com",
+        "state": "idle",
+        "secretTainted": false,
+        "controlEpoch": 0,
+        "ariaEpoch": 0,
+        "createdAt": "2026-12-18T00:00:00.000Z",
+        "updatedAt": "2026-12-18T00:00:00.000Z",
+        "activeTabId": "invalid_tab_prefix"
       }
     ]
   },
@@ -373,6 +430,34 @@
       {
         "type": "auth401.cancel",
         "sessionId": "sess_01"
+      },
+      {
+        "type": "tab.new",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "url": "https://docs.example.com/",
+        "activate": true
+      },
+      {
+        "type": "tab.new",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2
+      },
+      {
+        "type": "tab.switch",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "tabId": "tab_primary_01"
+      },
+      {
+        "type": "tab.close",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "tabId": "tab_blank_02"
       }
     ],
     "invalid": [
@@ -393,6 +478,27 @@
         "type": "stream.ack",
         "sessionId": "sess_01",
         "seq": 0
+      },
+      {
+        "type": "tab.new",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "url": "javascript:alert(1)"
+      },
+      {
+        "type": "tab.switch",
+        "sessionId": "sess_01",
+        "leaseId": "lease_abc123",
+        "controlEpoch": 2,
+        "tabId": "not_a_tab"
+      },
+      {
+        "type": "tab.close",
+        "sessionId": "sess_01",
+        "leaseId": "",
+        "controlEpoch": 2,
+        "tabId": "tab_01"
       }
     ]
   },
@@ -583,6 +689,61 @@
         "connectedOwners": 1,
         "adblockTotalBlocked": 15,
         "uptimeSec": 3620
+      },
+      {
+        "type": "session.updated",
+        "session": {
+          "sessionId": "sess_multitab_03",
+          "title": "Example Docs",
+          "url": "https://docs.example.com/guide",
+          "origin": "https://docs.example.com",
+          "state": "human_control",
+          "needsHumanReason": null,
+          "needsHumanMessage": null,
+          "secretTainted": false,
+          "controlEpoch": 5,
+          "ariaEpoch": 10,
+          "parentSessionId": null,
+          "createdAt": "2026-12-18T00:00:00.000Z",
+          "updatedAt": "2026-12-18T00:05:10.000Z",
+          "activeTabId": "tab_primary_01",
+          "tabs": [
+            {
+              "tabId": "tab_primary_01",
+              "index": 0,
+              "title": "Example Docs",
+              "url": "https://docs.example.com/guide",
+              "origin": "https://docs.example.com",
+              "active": true,
+              "loading": false,
+              "canGoBack": true,
+              "canGoForward": false,
+              "createdAt": "2026-12-18T00:00:00.000Z",
+              "updatedAt": "2026-12-18T00:05:10.000Z"
+            }
+          ]
+        }
+      },
+      {
+        "type": "tls.pending",
+        "approval": {
+          "approvalId": "tls_appr_tab_01",
+          "sessionId": "sess_multitab_03",
+          "tabId": "tab_lan_02",
+          "origin": "https://192.168.10.1",
+          "url": "https://192.168.10.1/",
+          "resolvedPrivateIp": "192.168.10.1",
+          "leafSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "subject": "CN=192.168.10.1",
+          "issuer": "CN=192.168.10.1",
+          "validFrom": "2026-12-18T00:00:00.000Z",
+          "validTo": "2027-12-18T00:00:00.000Z",
+          "errorCode": -202,
+          "errorDescription": "ERR_CERT_AUTHORITY_INVALID",
+          "isSelfSigned": true,
+          "sanList": ["192.168.10.1"],
+          "requestedAt": "2026-12-18T00:05:12.000Z"
+        }
       }
     ],
     "forwardCompatUnknownType": {
@@ -706,5 +867,268 @@
       "::1/129",
       "*"
     ]
+  },
+  "ownerTabPayloads": {
+    "tabListResponses": {
+      "valid": [
+        {
+          "tabs": [
+            {
+              "tabId": "tab_primary_01",
+              "index": 0,
+              "title": "Example Docs",
+              "url": "https://docs.example.com/guide",
+              "origin": "https://docs.example.com",
+              "active": true,
+              "loading": false,
+              "canGoBack": true,
+              "canGoForward": false,
+              "createdAt": "2026-12-18T00:00:00.000Z",
+              "updatedAt": "2026-12-18T00:05:00.000Z"
+            },
+            {
+              "tabId": "tab_blank_02",
+              "index": 1,
+              "title": "New Tab",
+              "url": "about:blank",
+              "origin": null,
+              "active": false,
+              "loading": false,
+              "createdAt": "2026-12-18T00:04:00.000Z",
+              "updatedAt": "2026-12-18T00:04:00.000Z"
+            }
+          ],
+          "activeTabId": "tab_primary_01",
+          "controlEpoch": 4
+        }
+      ],
+      "invalid": [
+        {
+          "tabs": [],
+          "activeTabId": "bad_id",
+          "controlEpoch": 0
+        },
+        {
+          "tabs": [],
+          "activeTabId": "tab_01",
+          "controlEpoch": -1
+        }
+      ]
+    },
+    "tabCreateRequests": {
+      "valid": [
+        {},
+        { "url": "https://example.com/" },
+        { "url": "about:blank", "activate": false }
+      ],
+      "invalid": [
+        { "url": "javascript:alert(1)" },
+        { "url": "file:///etc/passwd" }
+      ]
+    },
+    "tabCreateResponses": {
+      "valid": [
+        {
+          "tab": {
+            "tabId": "tab_02",
+            "index": 1,
+            "title": "New Tab",
+            "url": "about:blank",
+            "origin": null,
+            "active": true,
+            "loading": false,
+            "canGoBack": false,
+            "canGoForward": false,
+            "createdAt": "2026-12-18T00:06:00.000Z",
+            "updatedAt": "2026-12-18T00:06:00.000Z"
+          },
+          "tabs": [
+            {
+              "tabId": "tab_01",
+              "index": 0,
+              "title": "Example",
+              "url": "https://example.com/",
+              "origin": "https://example.com",
+              "active": false,
+              "loading": false,
+              "createdAt": "2026-12-18T00:00:00.000Z",
+              "updatedAt": "2026-12-18T00:05:00.000Z"
+            },
+            {
+              "tabId": "tab_02",
+              "index": 1,
+              "title": "New Tab",
+              "url": "about:blank",
+              "origin": null,
+              "active": true,
+              "loading": false,
+              "canGoBack": false,
+              "canGoForward": false,
+              "createdAt": "2026-12-18T00:06:00.000Z",
+              "updatedAt": "2026-12-18T00:06:00.000Z"
+            }
+          ],
+          "activeTabId": "tab_02",
+          "session": {
+            "sessionId": "sess_multitab_03",
+            "title": "New Tab",
+            "url": "about:blank",
+            "origin": null,
+            "state": "idle",
+            "needsHumanReason": null,
+            "needsHumanMessage": null,
+            "secretTainted": false,
+            "controlEpoch": 4,
+            "ariaEpoch": 10,
+            "parentSessionId": null,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:06:00.000Z",
+            "activeTabId": "tab_02"
+          }
+        }
+      ],
+      "invalid": [
+        {
+          "tab": { "tabId": "tab_02" },
+          "tabs": [],
+          "activeTabId": "tab_02"
+        }
+      ]
+    },
+    "tabActivateResponses": {
+      "valid": [
+        {
+          "tab": {
+            "tabId": "tab_01",
+            "index": 0,
+            "title": "Example",
+            "url": "https://example.com/",
+            "origin": "https://example.com",
+            "active": true,
+            "loading": false,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:06:05.000Z"
+          },
+          "tabs": [
+            {
+              "tabId": "tab_01",
+              "index": 0,
+              "title": "Example",
+              "url": "https://example.com/",
+              "origin": "https://example.com",
+              "active": true,
+              "loading": false,
+              "createdAt": "2026-12-18T00:00:00.000Z",
+              "updatedAt": "2026-12-18T00:06:05.000Z"
+            }
+          ],
+          "activeTabId": "tab_01",
+          "session": {
+            "sessionId": "sess_multitab_03",
+            "title": "Example",
+            "url": "https://example.com/",
+            "origin": "https://example.com",
+            "state": "idle",
+            "needsHumanReason": null,
+            "needsHumanMessage": null,
+            "secretTainted": false,
+            "controlEpoch": 4,
+            "ariaEpoch": 11,
+            "parentSessionId": null,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:06:05.000Z",
+            "activeTabId": "tab_01"
+          }
+        }
+      ],
+      "invalid": [
+        {
+          "activeTabId": "bad_tab",
+          "tabs": []
+        }
+      ]
+    },
+    "tabCloseResponses": {
+      "valid": [
+        {
+          "closedTabId": "tab_02",
+          "activeTabId": "tab_01",
+          "tabs": [
+            {
+              "tabId": "tab_01",
+              "index": 0,
+              "title": "Example",
+              "url": "https://example.com/",
+              "origin": "https://example.com",
+              "active": true,
+              "loading": false,
+              "createdAt": "2026-12-18T00:00:00.000Z",
+              "updatedAt": "2026-12-18T00:06:10.000Z"
+            }
+          ],
+          "session": {
+            "sessionId": "sess_multitab_03",
+            "title": "Example",
+            "url": "https://example.com/",
+            "origin": "https://example.com",
+            "state": "idle",
+            "needsHumanReason": null,
+            "needsHumanMessage": null,
+            "secretTainted": false,
+            "controlEpoch": 4,
+            "ariaEpoch": 12,
+            "parentSessionId": null,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:06:10.000Z",
+            "activeTabId": "tab_01"
+          }
+        }
+      ],
+      "invalid": [
+        {
+          "closedTabId": "bad_tab",
+          "activeTabId": "tab_01",
+          "tabs": []
+        }
+      ]
+    },
+    "navigateRequests": {
+      "valid": [
+        { "action": "back" },
+        { "action": "forward" },
+        { "action": "reload" },
+        { "action": "goto", "url": "https://example.com/docs" }
+      ],
+      "invalid": [
+        { "action": "goto" },
+        { "action": "goto", "url": "javascript:alert(1)" },
+        { "action": "invalid_action" }
+      ]
+    },
+    "navigateResponses": {
+      "valid": [
+        {
+          "session": {
+            "sessionId": "sess_multitab_03",
+            "title": "Example Docs",
+            "url": "https://example.com/docs",
+            "origin": "https://example.com",
+            "state": "idle",
+            "needsHumanReason": null,
+            "needsHumanMessage": null,
+            "secretTainted": false,
+            "controlEpoch": 4,
+            "ariaEpoch": 13,
+            "parentSessionId": null,
+            "createdAt": "2026-12-18T00:00:00.000Z",
+            "updatedAt": "2026-12-18T00:06:15.000Z",
+            "activeTabId": "tab_01"
+          }
+        }
+      ],
+      "invalid": [
+        {}
+      ]
+    }
   }
 }

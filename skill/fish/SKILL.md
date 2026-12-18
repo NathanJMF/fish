@@ -39,17 +39,25 @@ Fish strictly isolates **Agent Plane** automation from **Owner Plane** administr
 5. Inspect visually only when needed: `browser_screenshot` (`annotated: true` adds Set-of-Mark badges in Main Process; secret inputs are always redacted).
 6. Close when finished: `browser_close` (detaches debugger, clears storage/auth cache, and zeroizes session redactors and frame caches).
 
-### Compact MCP Tools (17)
+### Compact MCP Tools (21)
 
 | Category | Tools |
 | --- | --- |
 | Lifecycle | `browser_open`, `browser_list`, `browser_close` |
+| Multi-Tab | `browser_tabs`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close` |
 | Navigation & Wait | `browser_navigate`, `browser_wait`, `browser_handle_dialog` |
 | Observation | `browser_snapshot`, `browser_screenshot`, `browser_evaluate` |
 | Interaction | `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_scroll`, `browser_upload_file` |
 | Security & Human | `browser_fill_secret`, `browser_ask_human` |
 
-> **Note:** Six specialized tools (`browser_select`, `browser_scroll`, `browser_wait`, `browser_evaluate`, `browser_handle_dialog`, `browser_upload_file`) are intentionally MCP-only and not exposed as standalone CLI subcommands.
+> **Note:** Six specialized tools (`browser_select`, `browser_scroll`, `browser_wait`, `browser_evaluate`, `browser_handle_dialog`, `browser_upload_file`) are intentionally MCP-only and not exposed as standalone CLI subcommands. All existing tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill_secret`, etc.) automatically target the session's current `activeTabId`.
+
+### Multi-Tab & Popup Semantics
+- Each session supports up to **12 open tabs** (and up to **48 total tabs** across the runtime) sharing the same isolated RAM-only Electron partition (cookies, auth, TLS pins, and `@fish/adblock` rules).
+- Page popups (`window.open` / `target="_blank"`) open as managed tabs inside the same session (respecting `background-tab` disposition), inherit session-wide `secretTainted` state, and are pre-filtered by `@fish/adblock` `evaluatePopup` + URL scheme allowlists.
+- `browser_tabs` is read-only and lock-free. `browser_tab_new` enforces `allowLanTargets` scope before dispatch and maps malware blocks to `adblock_malware_blocked`.
+- Switching or closing the active tab advances the session-wide monotonic `ariaEpoch` and invalidates stale `@e1` refs from the previous tab; always run `browser_snapshot` after switching tabs.
+- Closing the last remaining tab automatically replaces it with a fresh `about:blank` tab (exempt from tab caps) so the session and any active Fishtank takeover stay alive.
 
 ### `fish` CLI Cheat Sheet
 
@@ -57,6 +65,10 @@ Fish strictly isolates **Agent Plane** automation from **Owner Plane** administr
 ```bash
 fish open https://example.com --label docs
 fish list
+fish tabs sess_1 [--json]
+fish tab-new sess_1 https://example.org [--no-activate] [--json]
+fish tab-switch sess_1 tab_abc123 [--json]
+fish tab-close sess_1 tab_abc123 [--json]
 fish navigate sess_1 https://router.example.local     # alias: fish goto
 fish snapshot sess_1 --interactive                    # alias: fish snap
 fish click sess_1 @e4 --epoch 2
@@ -83,6 +95,7 @@ fish adblock disable
 fish adblock bypass docs.example.com .internal.example.org
 fish session pause sess_1 --reason "Manual inspection"
 fish session resume sess_1
+fish session tabs sess_1 [--json]
 fish tls pins [--json]
 fish tls revoke https://10.10.0.1
 ```

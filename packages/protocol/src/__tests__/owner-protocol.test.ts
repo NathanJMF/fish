@@ -20,8 +20,15 @@ import {
   OWNER_WS_SUBPROTOCOL,
   OwnerErrorCodeSchema,
   OwnerErrorSchema,
+  OwnerNavigateRequestSchema,
+  OwnerNavigateResponseSchema,
   OwnerNodeInfoSchema,
   OwnerSessionCreateRequestSchema,
+  OwnerTabActivateResponseSchema,
+  OwnerTabCloseResponseSchema,
+  OwnerTabCreateRequestSchema,
+  OwnerTabCreateResponseSchema,
+  OwnerTabListResponseSchema,
   OwnerTokenCreateRequestSchema,
   OwnerTokenCreateResponseSchema,
   OwnerTokenInfoSchema,
@@ -31,6 +38,9 @@ import {
   OwnerWsServerMessageSchema,
   RemoteInputEventSchema,
   StreamTierSchema,
+  WsClientTabCloseSchema,
+  WsClientTabNewSchema,
+  WsClientTabSwitchSchema,
   decodeBinaryFrame,
   encodeBinaryFrame,
   parseOwnerWsServerMessage,
@@ -46,7 +56,7 @@ const JPEG_SAMPLE = Uint8Array.from([
 describe('@fish/protocol — Owner Plane constants, tokens & DTOs', () => {
   it('exports exact protocol version, header, subprotocol, and token formats', () => {
     expect(OWNER_PROTOCOL_MAJOR).toBe(1);
-    expect(OWNER_PROTOCOL_MINOR).toBe(0);
+    expect(OWNER_PROTOCOL_MINOR).toBe(1);
     expect(OWNER_PROTOCOL_HEADER).toBe('x-fish-protocol');
     expect(OWNER_WS_SUBPROTOCOL).toBe('fish-owner.v1');
     expect(OWNER_TOKEN_PREFIX).toBe('fown_');
@@ -157,6 +167,146 @@ describe('@fish/protocol — Owner Plane constants, tokens & DTOs', () => {
     });
     expect(parsed.nodeId).toBe('node-01');
     expect('futureMinorField' in parsed).toBe(false);
+  });
+
+  it('validates v1.1 Owner HTTP tab & navigate schemas and WS tab client messages', () => {
+    const NOW = '2026-12-18T00:00:00.000Z';
+    const tab0 = {
+      tabId: 'tab_main_01',
+      index: 0,
+      title: 'Example',
+      url: 'https://example.com/',
+      origin: 'https://example.com',
+      active: true,
+      loading: false,
+      canGoBack: true,
+      canGoForward: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const tab1 = {
+      tabId: 'tab_blank_02',
+      index: 1,
+      title: 'New Tab',
+      url: 'about:blank',
+      origin: null,
+      active: false,
+      loading: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const session = {
+      sessionId: 'sess_1',
+      title: 'Example',
+      url: 'https://example.com/',
+      origin: 'https://example.com',
+      state: 'idle' as const,
+      secretTainted: false,
+      controlEpoch: 3,
+      ariaEpoch: 5,
+      createdAt: NOW,
+      updatedAt: NOW,
+      activeTabId: 'tab_main_01',
+      tabs: [tab0, tab1],
+    };
+
+    const defaultCreate = OwnerTabCreateRequestSchema.parse({});
+    expect(defaultCreate).toEqual({ url: 'about:blank', activate: true });
+    expect(OwnerTabCreateRequestSchema.parse({ url: 'https://example.com/', activate: false })).toEqual({
+      url: 'https://example.com/',
+      activate: false,
+    });
+    expect(OwnerTabCreateRequestSchema.safeParse({ url: 'javascript:alert(1)' }).success).toBe(false);
+
+    expect(
+      OwnerTabListResponseSchema.parse({
+        tabs: [tab0, tab1],
+        activeTabId: 'tab_main_01',
+        controlEpoch: 3,
+      }).tabs,
+    ).toHaveLength(2);
+    expect(
+      OwnerTabCreateResponseSchema.parse({
+        tab: tab1,
+        tabs: [tab0, tab1],
+        activeTabId: 'tab_main_01',
+        session,
+      }).tab.origin,
+    ).toBeNull();
+    expect(
+      OwnerTabActivateResponseSchema.parse({
+        tab: tab0,
+        tabs: [tab0, tab1],
+        activeTabId: 'tab_main_01',
+        session,
+      }).activeTabId,
+    ).toBe('tab_main_01');
+    expect(
+      OwnerTabCloseResponseSchema.parse({
+        closedTabId: 'tab_blank_02',
+        activeTabId: 'tab_main_01',
+        tabs: [tab0],
+        session,
+      }).closedTabId,
+    ).toBe('tab_blank_02');
+
+    expect(OwnerNavigateRequestSchema.parse({ action: 'back' }).action).toBe('back');
+    expect(OwnerNavigateRequestSchema.parse({ action: 'forward' }).action).toBe('forward');
+    expect(OwnerNavigateRequestSchema.parse({ action: 'reload' }).action).toBe('reload');
+    expect(
+      OwnerNavigateRequestSchema.parse({ action: 'goto', url: 'https://example.com/' }).url,
+    ).toBe('https://example.com/');
+    expect(OwnerNavigateRequestSchema.safeParse({ action: 'goto' }).success).toBe(false);
+    expect(
+      OwnerNavigateRequestSchema.safeParse({ action: 'goto', url: 'data:text/html,hi' }).success,
+    ).toBe(false);
+    expect(OwnerNavigateResponseSchema.parse({ session }).session.activeTabId).toBe('tab_main_01');
+
+    // WS client tab messages
+    const wsNew = WsClientTabNewSchema.parse({
+      type: 'tab.new',
+      sessionId: 'sess_1',
+      leaseId: 'lease_1',
+      controlEpoch: 3,
+      url: 'https://example.com/',
+      activate: true,
+    });
+    expect(OwnerWsClientMessageSchema.parse(wsNew).type).toBe('tab.new');
+    expect(
+      OwnerWsClientMessageSchema.parse({
+        type: 'tab.new',
+        sessionId: 'sess_1',
+        leaseId: 'lease_1',
+        controlEpoch: 3,
+      }).type,
+    ).toBe('tab.new');
+    expect(
+      WsClientTabSwitchSchema.parse({
+        type: 'tab.switch',
+        sessionId: 'sess_1',
+        leaseId: 'lease_1',
+        controlEpoch: 3,
+        tabId: 'tab_main_01',
+      }).tabId,
+    ).toBe('tab_main_01');
+    expect(
+      OwnerWsClientMessageSchema.parse({
+        type: 'tab.close',
+        sessionId: 'sess_1',
+        leaseId: 'lease_1',
+        controlEpoch: 3,
+        tabId: 'tab_blank_02',
+      }).type,
+    ).toBe('tab.close');
+    expect(
+      WsClientTabCloseSchema.safeParse({
+        type: 'tab.close',
+        sessionId: 'sess_1',
+        leaseId: 'lease_1',
+        controlEpoch: 3,
+        tabId: 'bad_id',
+      }).success,
+    ).toBe(false);
   });
 });
 

@@ -8,6 +8,13 @@ import {
   FishNodeConfigSchema,
   OWNER_PROTOCOL_MAJOR,
   OWNER_PROTOCOL_MINOR,
+  OwnerNavigateRequestSchema,
+  OwnerNavigateResponseSchema,
+  OwnerTabActivateResponseSchema,
+  OwnerTabCloseResponseSchema,
+  OwnerTabCreateRequestSchema,
+  OwnerTabCreateResponseSchema,
+  OwnerTabListResponseSchema,
   OwnerWsClientMessageSchema,
   PROTOCOL_VERSION,
   RemoteInputEventSchema,
@@ -138,6 +145,59 @@ describe('@fish/protocol — canonical contract-vectors/v1.json', () => {
     expect(extraFields.known).toBe(true);
     if (extraFields.known) {
       expect('futureHotspotX' in extraFields.message).toBe(false);
+    }
+  });
+
+  it('validates v1.1 Owner HTTP tab & navigate payload vectors', () => {
+    const p = vectors.ownerTabPayloads;
+
+    for (const v of p.tabListResponses.valid) {
+      expect(OwnerTabListResponseSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.tabListResponses.invalid) {
+      expect(OwnerTabListResponseSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.tabCreateRequests.valid) {
+      expect(OwnerTabCreateRequestSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.tabCreateRequests.invalid) {
+      expect(OwnerTabCreateRequestSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.tabCreateResponses.valid) {
+      expect(OwnerTabCreateResponseSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.tabCreateResponses.invalid) {
+      expect(OwnerTabCreateResponseSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.tabActivateResponses.valid) {
+      expect(OwnerTabActivateResponseSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.tabActivateResponses.invalid) {
+      expect(OwnerTabActivateResponseSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.tabCloseResponses.valid) {
+      expect(OwnerTabCloseResponseSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.tabCloseResponses.invalid) {
+      expect(OwnerTabCloseResponseSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.navigateRequests.valid) {
+      expect(OwnerNavigateRequestSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.navigateRequests.invalid) {
+      expect(OwnerNavigateRequestSchema.safeParse(v).success).toBe(false);
+    }
+
+    for (const v of p.navigateResponses.valid) {
+      expect(OwnerNavigateResponseSchema.safeParse(v).success).toBe(true);
+    }
+    for (const v of p.navigateResponses.invalid) {
+      expect(OwnerNavigateResponseSchema.safeParse(v).success).toBe(false);
     }
   });
 });

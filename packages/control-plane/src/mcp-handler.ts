@@ -261,6 +261,10 @@ const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   browser_ask_human: 'Pause the session in needs_human state and wait for human takeover/resolution.',
   browser_handle_dialog: 'Accept or dismiss an active JavaScript alert, confirm, prompt, or beforeunload dialog.',
   browser_upload_file: 'Attach local file paths to a file input referenced by compact ARIA ref.',
+  browser_tabs: 'List all open tabs in an owned browser session and identify the active tab.',
+  browser_tab_new: 'Open a new tab inside an owned browser session, optionally navigating to an allowed URL.',
+  browser_tab_switch: 'Switch the active tab in an owned browser session by tabId.',
+  browser_tab_close: 'Close a tab in an owned browser session by tabId (replaces the last remaining tab with about:blank).',
 };
 
 type JsonSchemaObject = Record<string, unknown>;
@@ -450,7 +454,11 @@ function enforceScopePolicy(
     );
   }
 
-  if (toolName === 'browser_open' || toolName === 'browser_navigate') {
+  if (
+    toolName === 'browser_open' ||
+    toolName === 'browser_navigate' ||
+    toolName === 'browser_tab_new'
+  ) {
     const url = (parsedInput as { url?: string }).url;
     if (typeof url === 'string' && isLanOrLocalTargetUrl(url) && !agent.scopes.allowLanTargets) {
       throw new ControlPlaneToolError(

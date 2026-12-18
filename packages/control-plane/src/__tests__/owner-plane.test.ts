@@ -1116,4 +1116,215 @@ describe('@fish/control-plane Owner Plane TLS 1.3 HTTPS + WSS', () => {
       await mtlsServer.stop();
     }
   });
+
+  it('routes all 5 Owner HTTP tab/navigate endpoints cleanly, falls back with 501 on legacy mocks, and maps tab limits to 429 rate_limited', async () => {
+    // 1. Legacy mock without optional tab methods returns 501 cleanly
+    const legacyRes = await sendHttpsRequest({
+      port,
+      ca: serverCa.certPem,
+      method: 'GET',
+      path: '/api/v1/owner/sessions/sess_1/tabs',
+      headers: {
+        [OWNER_PROTOCOL_HEADER]: '1',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+    });
+    expect(legacyRes.statusCode).toBe(501);
+
+    // 2. Backend implementing all 5 multi-tab / navigate methods
+    let closeSessionCalled = 0;
+    const nowIso = new Date().toISOString();
+    const tab1 = {
+      tabId: 'tab_001',
+      index: 0,
+      title: 'Tab 1',
+      url: 'https://example.com/1',
+      origin: 'https://example.com',
+      active: true,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const tab2 = {
+      tabId: 'tab_002',
+      index: 1,
+      title: 'Tab 2',
+      url: 'https://example.com/2',
+      origin: 'https://example.com',
+      active: false,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const makeSummary = (activeTabId: string, tabs: typeof tab1[]) => ({
+      sessionId: 'sess_mt',
+      title: tabs.find((t) => t.tabId === activeTabId)?.title ?? '',
+      url: tabs.find((t) => t.tabId === activeTabId)?.url ?? 'about:blank',
+      origin: 'https://example.com',
+      state: 'idle' as const,
+      needsHumanReason: null,
+      needsHumanMessage: null,
+      secretTainted: false,
+      controlEpoch: 2,
+      ariaEpoch: 3,
+      parentSessionId: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      activeTabId,
+      tabs,
+    });
+
+    const tabBackend: OwnerPlaneBackend = {
+      ...mock.backend,
+      closeSession(sessionId) {
+        closeSessionCalled += 1;
+        return { sessionId, closed: true };
+      },
+      listTabs() {
+        return { tabs: [tab1, tab2], activeTabId: 'tab_001', controlEpoch: 2 };
+      },
+      openTab(_sid, input) {
+        if (input.url === 'https://limit.example/') {
+          const limitErr = new Error('Session reached maximum open tab cap (12)');
+          limitErr.name = 'SessionPoolLimitError';
+          throw limitErr;
+        }
+        const created = { ...tab2, url: input.url, active: input.activate };
+        return {
+          tab: created,
+          tabs: [tab1, created],
+          activeTabId: input.activate ? created.tabId : tab1.tabId,
+          session: makeSummary(input.activate ? created.tabId : tab1.tabId, [tab1, created]),
+        };
+      },
+      activateTab(_sid, tabId) {
+        const active = { ...tab2, tabId, active: true };
+        return {
+          tab: active,
+          tabs: [{ ...tab1, active: false }, active],
+          activeTabId: tabId,
+          session: makeSummary(tabId, [{ ...tab1, active: false }, active]),
+        };
+      },
+      closeTab(_sid, tabId) {
+        return {
+          closedTabId: tabId,
+          activeTabId: 'tab_001',
+          tabs: [tab1],
+          session: makeSummary('tab_001', [tab1]),
+        };
+      },
+      navigateSession(_sid, input) {
+        const navTab = { ...tab1, url: input.url ?? tab1.url };
+        return { session: makeSummary('tab_001', [navTab]) };
+      },
+    };
+
+    const tabServer = createOwnerPlaneServer({
+      host: '127.0.0.1',
+      port: 0,
+      tls: { cert: serverCert.certPem, key: serverCert.keyPem },
+      ownerTokenStore: ownerStore,
+      backend: tabBackend,
+    });
+    const started = await tabServer.start();
+    const authHeaders = {
+      [OWNER_PROTOCOL_HEADER]: '1',
+      Authorization: `Bearer ${ownerToken}`,
+    };
+
+    try {
+      const getTabs = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'GET',
+        path: '/api/v1/owner/sessions/sess_mt/tabs',
+        headers: authHeaders,
+      });
+      expect(getTabs.statusCode).toBe(200);
+      expect((getTabs.json() as { activeTabId: string; tabs: unknown[] }).tabs).toHaveLength(2);
+
+      const postTab = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'POST',
+        path: '/api/v1/owner/sessions/sess_mt/tabs',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://example.com/new', activate: true }),
+      });
+      expect(postTab.statusCode).toBe(201);
+      expect((postTab.json() as { activeTabId: string }).activeTabId).toBe('tab_002');
+
+      // Tab limit error maps strictly to v1.0 429 rate_limited + details.reason = tab_limit_reached
+      const limitTab = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'POST',
+        path: '/api/v1/owner/sessions/sess_mt/tabs',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://limit.example/' }),
+      });
+      expect(limitTab.statusCode).toBe(429);
+      expect(limitTab.json()).toMatchObject({
+        ok: false,
+        error: {
+          code: 'rate_limited',
+          retryable: true,
+          details: { reason: 'tab_limit_reached' },
+        },
+      });
+
+      const actTab = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'POST',
+        path: '/api/v1/owner/sessions/sess_mt/tabs/tab_002/activate',
+        headers: authHeaders,
+      });
+      expect(actTab.statusCode).toBe(200);
+      expect((actTab.json() as { activeTabId: string }).activeTabId).toBe('tab_002');
+
+      // DELETE .../tabs/:tabId must NOT collide with DELETE .../sessions/:sessionId
+      const delTab = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'DELETE',
+        path: '/api/v1/owner/sessions/sess_mt/tabs/tab_002',
+        headers: authHeaders,
+      });
+      expect(delTab.statusCode).toBe(200);
+      expect((delTab.json() as { closedTabId: string }).closedTabId).toBe('tab_002');
+      expect(closeSessionCalled).toBe(0);
+
+      // POST /navigate validates goto url requirement
+      const badNav = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'POST',
+        path: '/api/v1/owner/sessions/sess_mt/navigate',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'goto' }),
+      });
+      expect(badNav.statusCode).toBe(400);
+
+      const okNav = await sendHttpsRequest({
+        port: started.port,
+        ca: serverCa.certPem,
+        method: 'POST',
+        path: '/api/v1/owner/sessions/sess_mt/navigate',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'goto', url: 'https://example.com/dest' }),
+      });
+      expect(okNav.statusCode).toBe(200);
+      expect((okNav.json() as { session: { url: string } }).session.url).toBe(
+        'https://example.com/dest',
+      );
+    } finally {
+      await tabServer.stop();
+    }
+  });
 });

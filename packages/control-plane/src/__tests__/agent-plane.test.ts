@@ -472,7 +472,7 @@ describe('@fish/control-plane Agent Plane HTTP/MCP security & isolation', () => 
     expect(Number(throttled.headers['retry-after'])).toBeGreaterThanOrEqual(1);
   });
 
-  it('enforces scope policies and completes full MCP JSON-RPC initialize -> tools/list (17) -> tools/call round-trip', async () => {
+  it('enforces scope policies (including browser_tab_new LAN guard) and completes full MCP JSON-RPC initialize -> tools/list (21) -> tools/call round-trip', async () => {
     // Agent B lacks allowLanTargets -> 403 on LAN URLs.
     for (const blockedUrl of [
       'https://192.168.10.1',
@@ -513,7 +513,35 @@ describe('@fish/control-plane Agent Plane HTTP/MCP security & isolation', () => 
     const listRes = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     expect(listRes.statusCode).toBe(200);
     const tools = (listRes.json() as { result: { tools: Array<{ name: string }> } }).result.tools;
-    expect(tools).toHaveLength(17);
+    expect(tools).toHaveLength(21);
+    const toolNames = new Set(tools.map((t) => t.name));
+    expect(toolNames.has('browser_tabs')).toBe(true);
+    expect(toolNames.has('browser_tab_new')).toBe(true);
+    expect(toolNames.has('browser_tab_switch')).toBe(true);
+    expect(toolNames.has('browser_tab_close')).toBe(true);
+
+    // Agent B lacks allowLanTargets -> browser_tab_new to LAN/local URL MUST fail closed with 403 scope_denied!
+    const publicSession = await sendRawHttp({
+      port,
+      method: 'POST',
+      path: '/api/v1/tools/browser_open',
+      headers: { Authorization: `Bearer ${agentBToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+    expect(publicSession.statusCode).toBe(200);
+    const publicSid = (publicSession.json() as { result: { session: SessionSummary } }).result.session
+      .sessionId;
+    for (const lanUrl of ['https://192.168.10.1', 'http://127.0.0.1:8080']) {
+      const deniedTab = await sendRawHttp({
+        port,
+        method: 'POST',
+        path: '/api/v1/tools/browser_tab_new',
+        headers: { Authorization: `Bearer ${agentBToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: publicSid, url: lanUrl }),
+      });
+      expect(deniedTab.statusCode).toBe(403);
+      expect((deniedTab.json() as { error: { code: string } }).error.code).toBe('scope_denied');
+    }
 
     const openRes = await mcpPost({
       jsonrpc: '2.0',

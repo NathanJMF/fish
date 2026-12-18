@@ -86,6 +86,12 @@ export interface RedactorGuard {
   assertEvaluateAllowed(): void;
   assertActionAllowed(action: GuardedAction | GuardedActionKind): void;
   getRedactionRects(cdp: CdpSessionTransport): Promise<RedactionRect[]>;
+  /**
+   * Optional per-tab redactor scope factory. Shares session-wide secret tainting and
+   * `SecretRedactor` patterns with the parent guard while isolating `taintedNodeIds`
+   * and `getRedactionRects` per tab.
+   */
+  createTabScope?(): RedactorGuard;
   zeroize(): void;
 }
 

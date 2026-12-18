@@ -285,6 +285,12 @@ export interface WebContentsLike {
   goForward?(): void;
   canGoBack?(): boolean;
   canGoForward?(): boolean;
+  navigationHistory?: {
+    canGoBack(): boolean;
+    canGoForward(): boolean;
+    goBack?(): void;
+    goForward?(): void;
+  };
   stop?(): void;
   focus(): void;
   close(opts?: { waitForBeforeUnload?: boolean }): void;
@@ -295,6 +301,7 @@ export interface WebContentsLike {
   isPainting?(): boolean;
   setFrameRate?(fps: number): void;
   getFrameRate?(): number;
+  invalidate?(): void;
   setWindowOpenHandler(
     handler: (details: WindowOpenHandlerDetails) => WindowOpenHandlerResponse,
   ): void;
@@ -330,6 +337,22 @@ export interface WebContentsLike {
   on(
     event: 'did-navigate-in-page',
     listener: (event: ElectronEventLike, url: string) => void,
+  ): void;
+  on(event: 'did-start-loading', listener: () => void): void;
+  on(event: 'did-stop-loading', listener: () => void): void;
+  on(
+    event: 'page-title-updated',
+    listener: (event: ElectronEventLike, title: string, explicitSet?: boolean) => void,
+  ): void;
+  on(
+    event: 'did-fail-load',
+    listener: (
+      event: ElectronEventLike,
+      errorCode: number,
+      errorDescription: string,
+      validatedURL: string,
+      isMainFrame: boolean,
+    ) => void,
   ): void;
   on(event: 'destroyed', listener: () => void): void;
   on(event: string, listener: (...args: unknown[]) => void): void;

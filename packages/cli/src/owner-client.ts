@@ -5,7 +5,12 @@ import https from 'node:https';
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
-import { OWNER_PROTOCOL_MAJOR, SHA256_HEX_REGEX } from '@fish/protocol';
+import {
+  OWNER_PROTOCOL_MAJOR,
+  SHA256_HEX_REGEX,
+  type OwnerTabListResponse,
+  type SessionId,
+} from '@fish/protocol';
 import type { OwnerCliConfig } from './config.js';
 
 export const DEFAULT_OWNER_REQUEST_TIMEOUT_MS = 30_000;
@@ -357,4 +362,33 @@ export async function requestOwnerPlane(
     }
     clientReq.end();
   });
+}
+
+/**
+ * Lightweight Owner Plane HTTP client helper wrapping `requestOwnerPlane`.
+ */
+export class OwnerClient {
+  private readonly config: OwnerCliConfig;
+  private readonly requestImpl: OwnerRequestFn;
+
+  public constructor(config: OwnerCliConfig, requestImpl: OwnerRequestFn = requestOwnerPlane) {
+    this.config = config;
+    this.requestImpl = requestImpl;
+  }
+
+  public async listTabs(sessionId: SessionId): Promise<OwnerTabListResponse> {
+    const res = await this.requestImpl(this.config, {
+      method: 'GET',
+      path: `/api/v1/owner/sessions/${encodeURIComponent(sessionId)}/tabs`,
+    });
+    const payload = res.rawBody.length > 0 ? (JSON.parse(res.rawBody) as unknown) : {};
+    if (!res.ok) {
+      const errObj =
+        typeof payload === 'object' && payload !== null && 'error' in payload
+          ? (payload as { error?: { message?: string } }).error
+          : undefined;
+      throw new Error(errObj?.message ?? `Owner Plane request failed with HTTP ${res.status}`);
+    }
+    return payload as OwnerTabListResponse;
+  }
 }

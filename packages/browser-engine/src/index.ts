@@ -22,6 +22,7 @@ export {
   type CdpAXValue,
   type CdpFrameInfo,
   type CdpFrameTree,
+  type EpochSource,
   type SnapshotMode,
 } from './aria-snapshot.js';
 

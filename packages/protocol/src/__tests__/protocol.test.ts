@@ -39,6 +39,14 @@ import {
   BrowserSelectResponseSchema,
   BrowserSnapshotRequestSchema,
   BrowserSnapshotResponseSchema,
+  BrowserTabCloseRequestSchema,
+  BrowserTabCloseResponseSchema,
+  BrowserTabNewRequestSchema,
+  BrowserTabNewResponseSchema,
+  BrowserTabSwitchRequestSchema,
+  BrowserTabSwitchResponseSchema,
+  BrowserTabsRequestSchema,
+  BrowserTabsResponseSchema,
   BrowserTypeRequestSchema,
   BrowserTypeResponseSchema,
   BrowserUploadFileRequestSchema,
@@ -65,7 +73,10 @@ import {
   SessionStateSchema,
   SessionSummarySchema,
   Sha256HexSchema,
+  TAB_ID_REGEX,
   TOOL_SCHEMAS,
+  TabIdSchema,
+  TabSummarySchema,
   TlsPinDecisionSchema,
   TlsPinScopeSchema,
   ToolErrorCodeSchema,
@@ -121,8 +132,8 @@ const SAMPLE_DELTA = {
 };
 
 describe('@fish/protocol — session & security contracts', () => {
-  it('exports protocol version 0.2.0 and all session states / activity kinds / tool error codes', () => {
-    expect(PROTOCOL_VERSION).toBe('0.2.0');
+  it('exports protocol version 0.3.0 and all session states / activity kinds / tool error codes', () => {
+    expect(PROTOCOL_VERSION).toBe('0.3.0');
 
     expect(SessionStateSchema.options).toEqual([
       'idle',
@@ -146,6 +157,32 @@ describe('@fish/protocol — session & security contracts', () => {
     expect(ActivityEventKindSchema.options).toContain('adblock_blocked');
     expect(ActivityEventKindSchema.options).toContain('session_paused');
     expect(ActivityEventKindSchema.options).toContain('session_resumed');
+    expect(ActivityEventKindSchema.options).toContain('tab_opened');
+    expect(ActivityEventKindSchema.options).toContain('tab_switched');
+    expect(ActivityEventKindSchema.options).toContain('tab_closed');
+
+    // TabIdSchema & TabSummarySchema
+    expect(TAB_ID_REGEX.test('tab_abc-123_XYZ')).toBe(true);
+    expect(TabIdSchema.safeParse('tab_01').success).toBe(true);
+    expect(TabIdSchema.safeParse('tab_').success).toBe(false);
+    expect(TabIdSchema.safeParse('not_a_tab').success).toBe(false);
+    expect(TabIdSchema.safeParse('tab_bad/slash').success).toBe(false);
+    expect(TabIdSchema.safeParse(`tab_${'a'.repeat(65)}`).success).toBe(false);
+
+    const sampleTab = TabSummarySchema.parse({
+      tabId: 'tab_01',
+      index: 0,
+      title: 'New Tab',
+      url: 'about:blank',
+      origin: null,
+      active: true,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    });
+    expect(sampleTab.origin).toBeNull();
 
     expect(ToolErrorCodeSchema.options).toContain('session_paused');
     expect(ToolErrorCodeSchema.options).toContain('keeper_fill_active');
@@ -166,6 +203,8 @@ describe('@fish/protocol — session & security contracts', () => {
         scheme: 'Basic',
         url: 'https://router.example.local/',
       },
+      activeTabId: 'tab_01',
+      tabs: [sampleTab],
       unknownFutureMinorField: 'stripped-cleanly',
     });
     expect(parsedSummary.sessionId).toBe('sess_router_01');
@@ -173,6 +212,8 @@ describe('@fish/protocol — session & security contracts', () => {
     expect(parsedSummary.ownerOnly).toBe(true);
     expect(parsedSummary.pendingDialog?.type).toBe('confirm');
     expect(parsedSummary.pendingAuth?.host).toBe('router.example.local');
+    expect(parsedSummary.activeTabId).toBe('tab_01');
+    expect(parsedSummary.tabs).toHaveLength(1);
     expect('unknownFutureMinorField' in parsedSummary).toBe(false);
 
     expect(DialogTypeSchema.options).toEqual(['alert', 'confirm', 'prompt', 'beforeunload']);
@@ -290,6 +331,7 @@ describe('@fish/protocol — TLS pinning, RFC1918 CIDRs, general IPv4/IPv6 CIDRs
     const pending = PendingTlsApprovalSchema.parse({
       approvalId: 'tls_appr_1',
       sessionId: 'sess_router_01',
+      tabId: 'tab_lan_01',
       origin: 'https://192.168.10.1',
       url: 'https://192.168.10.1/',
       resolvedPrivateIp: '192.168.10.1',
@@ -304,6 +346,7 @@ describe('@fish/protocol — TLS pinning, RFC1918 CIDRs, general IPv4/IPv6 CIDRs
       requestedAt: NOW_ISO,
     });
     expect(pending.sanList).toEqual([]);
+    expect(pending.tabId).toBe('tab_lan_01');
 
     const decision = TlsPinDecisionSchema.parse({
       approvalId: 'tls_appr_1',
@@ -568,7 +611,7 @@ describe('@fish/protocol — Keeper v0.3.1 Consumer Pipe wire contract', () => {
   });
 });
 
-describe('@fish/protocol — navigation allowlist & all 17 MCP tool schemas', () => {
+describe('@fish/protocol — navigation allowlist & all 21 MCP tool schemas', () => {
   it('allows http:, https:, about:blank and rejects dangerous schemes', () => {
     for (const url of [
       'https://192.168.10.1/',
@@ -597,9 +640,9 @@ describe('@fish/protocol — navigation allowlist & all 17 MCP tool schemas', ()
     }
   });
 
-  it('covers all 17 registered tool request and response schemas', () => {
-    expect(ToolNameSchema.options).toHaveLength(17);
-    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(17);
+  it('covers all 21 registered tool request and response schemas', () => {
+    expect(ToolNameSchema.options).toHaveLength(21);
+    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(21);
 
     expect(BrowserOpenRequestSchema.parse({ label: 'Router' }).label).toBe('Router');
     expect(
@@ -792,6 +835,89 @@ describe('@fish/protocol — navigation allowlist & all 17 MCP tool schemas', ()
         controlEpoch: 3,
       }).uploadedCount,
     ).toBe(1);
+
+    const sampleTab = {
+      tabId: 'tab_01',
+      index: 0,
+      title: 'Example Router',
+      url: 'https://192.168.10.1/',
+      origin: 'https://192.168.10.1',
+      active: true,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    };
+
+    expect(BrowserTabsRequestSchema.parse({ sessionId: 'sess_router_01' }).sessionId).toBe(
+      'sess_router_01',
+    );
+    expect(
+      BrowserTabsResponseSchema.parse({
+        sessionId: 'sess_router_01',
+        activeTabId: 'tab_01',
+        tabs: [sampleTab],
+      }).tabs,
+    ).toHaveLength(1);
+
+    expect(
+      BrowserTabNewRequestSchema.parse({
+        sessionId: 'sess_router_01',
+        url: 'https://example.com/',
+        activate: false,
+      }).activate,
+    ).toBe(false);
+    expect(
+      BrowserTabNewRequestSchema.safeParse({
+        sessionId: 'sess_router_01',
+        url: 'javascript:alert(1)',
+      }).success,
+    ).toBe(false);
+    expect(
+      BrowserTabNewResponseSchema.parse({
+        sessionId: 'sess_router_01',
+        tab: sampleTab,
+        activeTabId: 'tab_01',
+        tabs: [sampleTab],
+        ariaEpoch: 8,
+        controlEpoch: 3,
+      }).ariaEpoch,
+    ).toBe(8);
+
+    expect(
+      BrowserTabSwitchRequestSchema.parse({
+        sessionId: 'sess_router_01',
+        tabId: 'tab_01',
+      }).tabId,
+    ).toBe('tab_01');
+    expect(
+      BrowserTabSwitchResponseSchema.parse({
+        sessionId: 'sess_router_01',
+        tab: sampleTab,
+        activeTabId: 'tab_01',
+        tabs: [sampleTab],
+        ariaEpoch: 9,
+        controlEpoch: 3,
+      }).activeTabId,
+    ).toBe('tab_01');
+
+    expect(
+      BrowserTabCloseRequestSchema.parse({
+        sessionId: 'sess_router_01',
+        tabId: 'tab_02',
+      }).tabId,
+    ).toBe('tab_02');
+    expect(
+      BrowserTabCloseResponseSchema.parse({
+        sessionId: 'sess_router_01',
+        closedTabId: 'tab_02',
+        activeTabId: 'tab_01',
+        tabs: [sampleTab],
+        ariaEpoch: 10,
+        controlEpoch: 3,
+      }).closedTabId,
+    ).toBe('tab_02');
   });
 });
 

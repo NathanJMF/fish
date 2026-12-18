@@ -63,6 +63,11 @@ export interface AriaRefEntry {
   epoch: number;
 }
 
+export interface EpochSource {
+  getEpoch(): number;
+  nextEpoch(): number;
+}
+
 export interface AriaSnapshotOptions {
   mode?: SnapshotMode;
   maxChars?: number;
@@ -496,7 +501,8 @@ function computeCompactDiff(
 export class AriaSnapshotEngine {
   private readonly cdp: CdpSessionTransport;
   private readonly redactor: RedactorGuard;
-  private snapshotEpoch = 0;
+  private readonly epochSource: EpochSource;
+  private capturedAtEpoch = 0;
   private invalidated = false;
   private autoAttachEnabled = false;
   private refs = new Map<string, AriaRefEntry>();
@@ -531,9 +537,25 @@ export class AriaSnapshotEngine {
     }
   };
 
-  public constructor(cdp: CdpSessionTransport, redactor: RedactorGuard) {
+  public constructor(
+    cdp: CdpSessionTransport,
+    redactor: RedactorGuard,
+    epochSource?: EpochSource,
+  ) {
     this.cdp = cdp;
     this.redactor = redactor;
+    if (epochSource) {
+      this.epochSource = epochSource;
+    } else {
+      let localEpoch = 0;
+      this.epochSource = {
+        getEpoch: () => localEpoch,
+        nextEpoch: () => {
+          localEpoch += 1;
+          return localEpoch;
+        },
+      };
+    }
     this.cdp.on('Target.attachedToTarget', this.onAttachedToTarget);
     this.cdp.on('Target.detachedFromTarget', this.onDetachedFromTarget);
   }
@@ -545,21 +567,28 @@ export class AriaSnapshotEngine {
   }
 
   public getEpoch(): number {
-    return this.snapshotEpoch;
+    return this.epochSource.getEpoch();
   }
 
   /**
-   * Increments the monotonic snapshot epoch and invalidates all active refs.
-   * Called on human handback or page navigation so stale refs fail fast with `STALE_REF`.
+   * Invalidates all active refs on this engine WITHOUT advancing the shared `epochSource`.
+   * Used when a background tab navigates so the active tab's `ariaEpoch` and refs stay valid.
    */
-  public bumpEpoch(): number {
+  public invalidate(): void {
     for (const ref of this.refs.keys()) {
       this.retiredRefs.add(ref);
     }
     this.refs.clear();
-    this.snapshotEpoch += 1;
     this.invalidated = true;
-    return this.snapshotEpoch;
+  }
+
+  /**
+   * Increments the monotonic snapshot epoch and invalidates all active refs.
+   * Called on human handback, active tab switch, or active page navigation so stale refs fail fast with `STALE_REF`.
+   */
+  public bumpEpoch(): number {
+    this.invalidate();
+    return this.epochSource.nextEpoch();
   }
 
   /**
@@ -592,19 +621,24 @@ export class AriaSnapshotEngine {
       });
     }
 
-    if (expectedEpoch !== undefined && expectedEpoch !== this.snapshotEpoch) {
+    const currentEpoch = this.epochSource.getEpoch();
+
+    if (
+      expectedEpoch !== undefined &&
+      (expectedEpoch !== currentEpoch || expectedEpoch !== this.capturedAtEpoch)
+    ) {
       throw new BrowserEngineError(
         'STALE_REF',
-        `Stale ref "${ref}": expected epoch ${expectedEpoch}, current epoch is ${this.snapshotEpoch}. Capture a fresh snapshot first.`,
-        { ref, expectedEpoch, currentEpoch: this.snapshotEpoch },
+        `Stale ref "${ref}": expected epoch ${expectedEpoch}, current epoch is ${currentEpoch}. Capture a fresh snapshot first.`,
+        { ref, expectedEpoch, currentEpoch, capturedAtEpoch: this.capturedAtEpoch },
       );
     }
 
-    if (this.invalidated) {
+    if (this.invalidated || this.capturedAtEpoch !== currentEpoch) {
       throw new BrowserEngineError(
         'STALE_REF',
-        `Stale ref "${ref}": snapshot epoch ${this.snapshotEpoch} was invalidated (e.g., navigation or human handback). Capture a fresh snapshot first.`,
-        { ref, currentEpoch: this.snapshotEpoch },
+        `Stale ref "${ref}": snapshot epoch ${currentEpoch} was invalidated (e.g., navigation, tab switch, or human handback). Capture a fresh snapshot first.`,
+        { ref, currentEpoch, capturedAtEpoch: this.capturedAtEpoch },
       );
     }
 
@@ -613,14 +647,14 @@ export class AriaSnapshotEngine {
       if (this.retiredRefs.has(ref)) {
         throw new BrowserEngineError(
           'STALE_REF',
-          `Stale ref "${ref}" is no longer present in snapshot epoch ${this.snapshotEpoch}.`,
-          { ref, currentEpoch: this.snapshotEpoch },
+          `Stale ref "${ref}" is no longer present in snapshot epoch ${currentEpoch}.`,
+          { ref, currentEpoch },
         );
       }
       throw new BrowserEngineError(
         'ELEMENT_NOT_FOUND',
-        `Element ref "${ref}" was not found in snapshot epoch ${this.snapshotEpoch}.`,
-        { ref, currentEpoch: this.snapshotEpoch },
+        `Element ref "${ref}" was not found in snapshot epoch ${currentEpoch}.`,
+        { ref, currentEpoch },
       );
     }
 
@@ -660,12 +694,11 @@ export class AriaSnapshotEngine {
     const mainFrameId = mainFrame?.id ?? 'main';
     const rawMainUrl = mainFrame?.url ?? '';
 
-    // Retire previous refs and bump monotonic snapshot epoch.
+    // Retire previous refs and allocate next monotonic snapshot epoch.
     for (const oldRef of this.refs.keys()) {
       this.retiredRefs.add(oldRef);
     }
-    this.snapshotEpoch += 1;
-    const currentEpoch = this.snapshotEpoch;
+    const currentEpoch = this.epochSource.nextEpoch();
     const newRefs = new Map<string, AriaRefEntry>();
 
     // Determine effective rendering mode ('diff' renders an 'interactive' tree then computes delta).
@@ -788,6 +821,7 @@ export class AriaSnapshotEngine {
     }
 
     this.refs = newRefs;
+    this.capturedAtEpoch = currentEpoch;
     this.invalidated = false;
 
     let finalLines: string[];

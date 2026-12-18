@@ -1712,7 +1712,7 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
           ),
         ).rejects.toMatchObject({ code: 'scope_denied', httpStatus: 403 });
 
-        // Popup spawned from ownerOnly session inherits ownerOnly: true!
+        // Popup spawned from ownerOnly session opens as an in-session managed tab inheriting ownerOnly: true!
         const managedOwner = runtime.sessionManager.getSession(ownerSess.sessionId)!;
         const ownerWc = managedOwner.window.webContents as MockWebContents;
         ownerWc.windowOpenHandler!({
@@ -1722,14 +1722,24 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
           disposition: 'new-window',
         });
         await new Promise((r) => setTimeout(r, 20));
-        expect(managedOwner.childSessionIds.size).toBe(1);
-        const childId = Array.from(managedOwner.childSessionIds)[0]!;
-        expect(runtime.sessionManager.getSession(childId)?.ownerOnly).toBe(true);
+        expect(managedOwner.tabs).toHaveLength(2);
+        expect(managedOwner.ownerOnly).toBe(true);
+        const popupTab = managedOwner.tabs[1]!;
 
         await expect(
           executeAuthorizedTool(
-            'browser_close',
-            { sessionId: childId },
+            'browser_tabs',
+            { sessionId: ownerSess.sessionId },
+            adminAgent,
+            adminAgentStore,
+            runtime.agentBackend,
+          ),
+        ).rejects.toMatchObject({ code: 'scope_denied', httpStatus: 403 });
+
+        await expect(
+          executeAuthorizedTool(
+            'browser_tab_close',
+            { sessionId: ownerSess.sessionId, tabId: popupTab.tabId },
             adminAgent,
             adminAgentStore,
             runtime.agentBackend,

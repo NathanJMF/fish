@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AdblockDomainSchema } from './adblock.js';
-import { SessionIdSchema } from './session.js';
+import { SessionIdSchema, TabIdSchema } from './session.js';
 
 /**
  * Exact 64-character lowercase hexadecimal SHA-256 fingerprint (no colons, no uppercase).
@@ -110,6 +110,7 @@ export type LanTlsPin = z.infer<typeof LanTlsPinSchema>;
 export const PendingTlsApprovalSchema = z.object({
   approvalId: z.string().min(1),
   sessionId: SessionIdSchema,
+  tabId: TabIdSchema.optional(),
   origin: HttpsOriginSchema,
   url: z.string().url(),
   resolvedPrivateIp: z.string().min(1),

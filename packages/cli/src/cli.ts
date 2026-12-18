@@ -18,10 +18,15 @@ import {
   type BrowserOpenResponse,
   type BrowserScreenshotResponse,
   type BrowserSnapshotResponse,
+  type BrowserTabCloseResponse,
+  type BrowserTabNewResponse,
+  type BrowserTabSwitchResponse,
+  type BrowserTabsResponse,
   type LanTlsPin,
   type OwnerNodeInfo,
   type OwnerSessionPauseResponse,
   type OwnerSessionResumeResponse,
+  type OwnerTabListResponse,
   type OwnerTokenCreateRequest,
   type OwnerTokenCreateResponse,
   type OwnerTokenInfo,
@@ -41,6 +46,7 @@ export type OwnerCliAction =
   | { op: 'adblock_policy'; body: { enabled?: boolean; bypassDomains?: string[] } }
   | { op: 'session_pause'; sessionId: string; reason?: string }
   | { op: 'session_resume'; sessionId: string }
+  | { op: 'session_tabs'; sessionId: string }
   | { op: 'tls_pins' }
   | { op: 'tls_revoke'; origin: string };
 
@@ -81,6 +87,10 @@ Agent Plane Commands (FISH_URL / FISH_TOKEN):
   open [url] [--label <name>] [--width <n>] [--height <n>]
   list [--all]
   close <sessionId>
+  tabs <sessionId>
+  tab-new <sessionId> [url] [--no-activate]
+  tab-switch <sessionId> <tabId>
+  tab-close <sessionId> <tabId>
   navigate|goto <sessionId> <url> [--wait <commit|domcontentloaded|load|networkidle>] [--timeout <ms>]
   snapshot|snap <sessionId> [--interactive] [--max-chars <n>] [--no-iframes]
   click <sessionId> <ref> [--epoch <n>] [--button <left|middle|right>] [--count <n>]
@@ -103,6 +113,7 @@ Owner Plane Admin Commands (FISH_OWNER_URL / FISH_OWNER_TOKEN, TLS 1.3):
   adblock bypass <domains...> [--clear] [--json]
   session pause <sessionId> [--reason <text>] [--json]
   session resume <sessionId> [--json]
+  session tabs <sessionId> [--json]
   tls pins [--json]
   tls revoke <origin> [--json]
 
@@ -263,6 +274,77 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         kind: 'tool',
         toolName: 'browser_close',
         args: { sessionId },
+        jsonOutput,
+        urlOverride,
+      };
+    }
+
+    case 'tabs': {
+      const sessionId = rest[0];
+      if (!sessionId || rest.length !== 1 || sessionId.startsWith('-')) {
+        throw new CliUsageError('Usage: fish tabs <sessionId> [--json]');
+      }
+      return {
+        kind: 'tool',
+        toolName: 'browser_tabs',
+        args: { sessionId },
+        jsonOutput,
+        urlOverride,
+      };
+    }
+
+    case 'tab-new': {
+      const positionals: string[] = [];
+      let noActivate = false;
+
+      for (const arg of rest) {
+        if (arg === '--no-activate') {
+          noActivate = true;
+        } else if (arg.startsWith('-')) {
+          throw new CliUsageError(`Unknown flag for tab-new: ${arg}`);
+        } else {
+          positionals.push(arg);
+        }
+      }
+
+      if (positionals.length < 1 || positionals.length > 2) {
+        throw new CliUsageError('Usage: fish tab-new <sessionId> [url] [--no-activate] [--json]');
+      }
+
+      const args: Record<string, unknown> = {
+        sessionId: positionals[0]!,
+      };
+      if (positionals[1] !== undefined) {
+        args.url = positionals[1];
+      }
+      if (noActivate) {
+        args.activate = false;
+      }
+
+      return { kind: 'tool', toolName: 'browser_tab_new', args, jsonOutput, urlOverride };
+    }
+
+    case 'tab-switch': {
+      if (rest.length !== 2 || rest[0]!.startsWith('-') || rest[1]!.startsWith('-')) {
+        throw new CliUsageError('Usage: fish tab-switch <sessionId> <tabId> [--json]');
+      }
+      return {
+        kind: 'tool',
+        toolName: 'browser_tab_switch',
+        args: { sessionId: rest[0]!, tabId: rest[1]! },
+        jsonOutput,
+        urlOverride,
+      };
+    }
+
+    case 'tab-close': {
+      if (rest.length !== 2 || rest[0]!.startsWith('-') || rest[1]!.startsWith('-')) {
+        throw new CliUsageError('Usage: fish tab-close <sessionId> <tabId> [--json]');
+      }
+      return {
+        kind: 'tool',
+        toolName: 'browser_tab_close',
+        args: { sessionId: rest[0]!, tabId: rest[1]! },
         jsonOutput,
         urlOverride,
       };
@@ -775,7 +857,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
           sessionId: validateSessionId(sessionId),
         });
       }
-      throw new CliUsageError('Usage: fish session <pause|resume> <sessionId> ...');
+      if (sub === 'tabs') {
+        const sessionId = subArgs[0];
+        if (!sessionId || subArgs.length !== 1 || sessionId.startsWith('-')) {
+          throw new CliUsageError('Usage: fish session tabs <sessionId> [--json]');
+        }
+        return ownerCmd({
+          op: 'session_tabs',
+          sessionId: validateSessionId(sessionId),
+        });
+      }
+      throw new CliUsageError('Usage: fish session <pause|resume|tabs> <sessionId> ...');
     }
 
     case 'tls': {
@@ -859,6 +951,30 @@ function formatCompactResult(toolName: ToolName, result: unknown, outFile?: stri
         return `saved ${outFile} (${r.width}x${r.height} ${r.mimeType} redacted=${r.redacted} annotated=${r.annotated} epoch=${r.ariaEpoch})`;
       }
       return JSON.stringify(r);
+    }
+    case 'browser_tabs': {
+      const r = result as BrowserTabsResponse;
+      if (r.tabs.length === 0) {
+        return 'no tabs';
+      }
+      return r.tabs
+        .map(
+          (t) =>
+            `${t.active ? '*' : ' '}[${t.index}] ${t.tabId}\tloading=${t.loading}\t${t.url}\t${JSON.stringify(t.title)}`,
+        )
+        .join('\n');
+    }
+    case 'browser_tab_new': {
+      const r = result as BrowserTabNewResponse;
+      return `${r.sessionId} tab=${r.tab.tabId} active=${r.activeTabId} count=${r.tabs.length} epoch=${r.ariaEpoch} url=${r.tab.url}`;
+    }
+    case 'browser_tab_switch': {
+      const r = result as BrowserTabSwitchResponse;
+      return `${r.sessionId} active=${r.activeTabId} epoch=${r.ariaEpoch} url=${r.tab.url} title=${JSON.stringify(r.tab.title)}`;
+    }
+    case 'browser_tab_close': {
+      const r = result as BrowserTabCloseResponse;
+      return `${r.sessionId} closed=${r.closedTabId} active=${r.activeTabId} count=${r.tabs.length} epoch=${r.ariaEpoch}`;
     }
     default:
       return JSON.stringify(result);
@@ -958,6 +1074,19 @@ function formatOwnerResult(action: OwnerCliAction, result: unknown): string {
       return `${r.session.sessionId} state=${r.session.state} controlEpoch=${r.session.controlEpoch} ariaEpoch=${r.session.ariaEpoch}`;
     }
 
+    case 'session_tabs': {
+      const r = result as OwnerTabListResponse;
+      if (r.tabs.length === 0) {
+        return 'no tabs';
+      }
+      return r.tabs
+        .map(
+          (t) =>
+            `${t.active ? '*' : ' '}[${t.index}] ${t.tabId}\tloading=${t.loading}\t${t.url}\t${JSON.stringify(t.title)}`,
+        )
+        .join('\n');
+    }
+
     case 'tls_pins': {
       const pins: LanTlsPin[] = Array.isArray(result)
         ? (result as LanTlsPin[])
@@ -1012,6 +1141,11 @@ function buildOwnerHttpRequest(action: OwnerCliAction): {
         method: 'POST',
         path: `/api/v1/owner/sessions/${encodeURIComponent(action.sessionId)}/resume`,
         body: {},
+      };
+    case 'session_tabs':
+      return {
+        method: 'GET',
+        path: `/api/v1/owner/sessions/${encodeURIComponent(action.sessionId)}/tabs`,
       };
     case 'tls_pins':
       return { method: 'GET', path: '/api/v1/owner/tls/pins' };

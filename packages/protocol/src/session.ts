@@ -12,6 +12,40 @@ export const SessionIdSchema = z
 export type SessionId = z.infer<typeof SessionIdSchema>;
 
 /**
+ * Safe tab identifier scoped within a managed browser session (`tab_<1..64 safe chars>`).
+ */
+export const TAB_ID_REGEX = /^tab_[a-zA-Z0-9_-]{1,64}$/;
+
+export const TabIdSchema = z
+  .string()
+  .regex(
+    TAB_ID_REGEX,
+    'Tab ID must start with "tab_" followed by 1..64 alphanumeric, underscore, or hyphen characters',
+  );
+
+export type TabId = z.infer<typeof TabIdSchema>;
+
+/**
+ * Scrubbed metadata summary for a single tab within a managed browser session.
+ * Wire DTO: intentionally non-strict to support forward-compatible minor additions.
+ */
+export const TabSummarySchema = z.object({
+  tabId: TabIdSchema,
+  index: z.number().int().min(0),
+  title: z.string(),
+  url: z.string(),
+  origin: z.string().nullable(),
+  active: z.boolean(),
+  loading: z.boolean(),
+  canGoBack: z.boolean().optional(),
+  canGoForward: z.boolean().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+
+export type TabSummary = z.infer<typeof TabSummarySchema>;
+
+/**
  * Lifecycle & human-coordination state machine for an agent browser session.
  */
 export const SessionStateSchema = z.enum([
@@ -95,6 +129,8 @@ export const SessionSummarySchema = z.object({
   ownerOnly: z.boolean().optional(),
   pendingDialog: PendingDialogSummarySchema.nullable().optional(),
   pendingAuth: PendingAuthSummarySchema.nullable().optional(),
+  activeTabId: TabIdSchema.optional(),
+  tabs: z.array(TabSummarySchema).optional(),
 });
 
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
@@ -123,6 +159,9 @@ export const ActivityEventKindSchema = z.enum([
   'adblock_blocked',
   'session_paused',
   'session_resumed',
+  'tab_opened',
+  'tab_switched',
+  'tab_closed',
 ]);
 
 export type ActivityEventKind = z.infer<typeof ActivityEventKindSchema>;

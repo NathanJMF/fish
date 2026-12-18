@@ -52,6 +52,10 @@ import {
   type BrowserAskHumanResponse,
   type BrowserFillSecretResponse,
   type BrowserNavigateResponse,
+  type BrowserTabCloseResponse,
+  type BrowserTabNewResponse,
+  type BrowserTabSwitchResponse,
+  type BrowserTabsResponse,
   type OwnerNodeInfo,
   type SessionId,
   type SessionLock,
@@ -73,8 +77,11 @@ import { OwnerWsHub } from './owner-ws-hub.js';
 import { ScreencastManager } from './screencast.js';
 import {
   SessionManager,
+  SessionPoolLimitError,
   type HumanWaiterResolution,
+  type LastMainFrameBlockReason,
   type ManagedAgentSession,
+  type ManagedTab,
   type SessionManagerOptions,
 } from './session-manager.js';
 import { LanTlsPinStore } from './tls-policy.js';
@@ -89,7 +96,7 @@ export * from './owner-takeover.js';
 export * from './owner-ws-hub.js';
 export * from './discovery-announcer.js';
 
-export const FISH_RUNTIME_VERSION = '0.2.2';
+export const FISH_RUNTIME_VERSION = '0.3.0';
 export const DEFAULT_ADBLOCK_AUTO_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_KEEPER_AUTO_PAIR_TIMEOUT_MS = 2_000;
 export const DEFAULT_KEEPER_AUTO_PAIR_BACKOFF_MS: readonly number[] = [
@@ -339,8 +346,63 @@ function mapToolError(err: unknown): ControlPlaneToolError {
       details: err.details,
     });
   }
+  if (err instanceof SessionPoolLimitError) {
+    return new ControlPlaneToolError('invalid_input', err.message, {
+      httpStatus: 429,
+      retryable: true,
+      details: err.details,
+    });
+  }
   if (err instanceof OwnerPlaneError) {
-    return new ControlPlaneToolError('internal_error', err.message);
+    switch (err.code) {
+      case 'session_not_found':
+        return new ControlPlaneToolError('session_not_found', err.message, {
+          httpStatus: 404,
+          details: err.details,
+        });
+      case 'session_closed':
+        return new ControlPlaneToolError('session_closed', err.message, {
+          httpStatus: 409,
+          details: err.details,
+        });
+      case 'keeper_fill_active':
+        return new ControlPlaneToolError('keeper_fill_active', err.message, {
+          httpStatus: 409,
+          retryable: true,
+          details: err.details,
+        });
+      case 'human_control_active':
+        return new ControlPlaneToolError('human_control_active', err.message, {
+          httpStatus: 409,
+          retryable: true,
+          details: err.details,
+        });
+      case 'not_found':
+        return new ControlPlaneToolError('element_not_found', err.message, {
+          httpStatus: 404,
+          details: err.details,
+        });
+      case 'invalid_input':
+        return new ControlPlaneToolError('invalid_input', err.message, {
+          httpStatus: 400,
+          details: err.details,
+        });
+      case 'rate_limited':
+        return new ControlPlaneToolError('invalid_input', err.message, {
+          httpStatus: 429,
+          retryable: true,
+          details: err.details,
+        });
+      case 'forbidden':
+        return new ControlPlaneToolError('scope_denied', err.message, {
+          httpStatus: 403,
+          details: err.details,
+        });
+      default:
+        return new ControlPlaneToolError('internal_error', err.message, {
+          details: err.details,
+        });
+    }
   }
   const message = err instanceof Error ? err.message : String(err);
   return new ControlPlaneToolError('internal_error', message);
@@ -654,7 +716,10 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
       sensitiveFsOptions: options.sensitiveFsOptions,
     });
 
-  const drivers = new Map<SessionId, BrowserActionDriver>();
+  const activeLockContexts = new Map<
+    SessionId,
+    { signal: AbortSignal; controlEpoch: number } | null
+  >();
   let wsHub!: OwnerWsHub;
   let takeoverManager!: OwnerTakeoverManager;
   let sessionManager!: SessionManager;
@@ -694,6 +759,9 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     onSessionUpdated: (summary) => {
       wsHub.broadcastSessionUpdated(summary);
     },
+    onActiveTabChanged: async (sessionId, tab) => {
+      await takeoverManager.onActiveTabChanged(sessionId, tab.cdp, tab.tabRedactor);
+    },
     onPendingTlsApproval: (approval) => {
       wsHub.broadcastTlsPending(approval);
     },
@@ -719,8 +787,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
       wsHub.broadcastTakeoverFileChooserOpened(payload);
     },
     onSessionClosed: (sessionId) => {
-      drivers.get(sessionId)?.dispose();
-      drivers.delete(sessionId);
+      activeLockContexts.delete(sessionId);
       agentTokenStore.releaseOwnedSession(sessionId);
       takeoverManager.handleSessionClosed(sessionId);
       wsHub.broadcastSessionClosed(sessionId);
@@ -752,6 +819,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     'takeover.select.v1',
     'takeover.file_chooser.v1',
     'adblock.v1',
+    'tabs.v1',
   ];
 
   const getNodeInfo = (): OwnerNodeInfo => ({
@@ -793,6 +861,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
   const createStateTrackingLock = (managed: ManagedAgentSession): SessionLock => ({
     withExclusive: (fn, opts) =>
       managed.lock.withExclusive(async (signal, controlEpoch) => {
+        const wasNeedsHuman = managed.state === 'needs_human';
         const targetState: SessionState = opts?.nonPreemptible ? 'keeper_fill' : 'working';
         managed.state = targetState;
         managed.updatedAt = new Date(now()).toISOString();
@@ -801,7 +870,8 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
           return await fn(signal, controlEpoch);
         } finally {
           if (managed.state === targetState) {
-            managed.state = 'idle';
+            managed.state =
+              wasNeedsHuman && managed.needsHumanReason !== null ? 'needs_human' : 'idle';
             managed.updatedAt = new Date(now()).toISOString();
             sessionManager.notifySessionUpdated(managed.sessionId);
           }
@@ -816,20 +886,60 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     isHumanControl: () => managed.lock.isHumanControl(),
   });
 
-  const getOrCreateDriver = (managed: ManagedAgentSession): BrowserActionDriver => {
-    let driver = drivers.get(managed.sessionId);
-    if (!driver) {
-      driver = new BrowserActionDriver({
+  /**
+   * Pass-through `SessionLock` adapter used inside `withSessionExclusive`:
+   * `SessionLockImpl.withExclusive` is strictly non-reentrant, so the outer `invokeTool`
+   * boundary acquires `createStateTrackingLock(managed).withExclusive(...)` ONCE and
+   * populates `activeLockContexts` for `ManagedTab.driver` and `secretInjector.fillSecret`.
+   */
+  const createPassThroughLock = (managed: ManagedAgentSession): SessionLock => ({
+    withExclusive: async (fn) => {
+      const ctx = activeLockContexts.get(managed.sessionId);
+      if (!ctx) {
+        throw new Error(
+          `Internal lock invariant violation: active exclusive lock not held for session '${managed.sessionId}'`,
+        );
+      }
+      return await fn(ctx.signal, ctx.controlEpoch);
+    },
+    acquireHumanTakeover: (opts) => managed.lock.acquireHumanTakeover(opts),
+    releaseHumanTakeover: (opts) => managed.lock.releaseHumanTakeover(opts),
+    setPaused: (paused) => managed.lock.setPaused(paused),
+    isPaused: () => managed.lock.isPaused(),
+    isNonPreemptibleActive: () => managed.lock.isNonPreemptibleActive(),
+    getControlEpoch: () => managed.lock.getControlEpoch(),
+    isHumanControl: () => managed.lock.isHumanControl(),
+  });
+
+  const withSessionExclusive = async <T>(
+    managed: ManagedAgentSession,
+    fn: (signal: AbortSignal, controlEpoch: number) => Promise<T>,
+    opts?: { nonPreemptible?: boolean },
+  ): Promise<T> =>
+    await createStateTrackingLock(managed).withExclusive(async (signal, controlEpoch) => {
+      activeLockContexts.set(managed.sessionId, { signal, controlEpoch });
+      try {
+        return await fn(signal, controlEpoch);
+      } finally {
+        activeLockContexts.set(managed.sessionId, null);
+      }
+    }, opts);
+
+  const getOrCreateTabDriver = (
+    managed: ManagedAgentSession,
+    tab: ManagedTab,
+  ): BrowserActionDriver => {
+    if (!tab.driver) {
+      tab.driver = new BrowserActionDriver({
         sessionId: managed.sessionId,
-        cdp: managed.cdp,
-        redactor: managed.redactor,
-        lock: createStateTrackingLock(managed),
-        snapshotEngine: managed.snapshotEngine,
+        cdp: tab.cdp,
+        redactor: tab.tabRedactor,
+        lock: createPassThroughLock(managed),
+        snapshotEngine: tab.snapshotEngine,
         initialState: managed.state,
       });
-      drivers.set(managed.sessionId, driver);
     }
-    return driver;
+    return tab.driver;
   };
 
   const requireAgentAccessibleSession = (sessionId: SessionId): ManagedAgentSession => {
@@ -876,7 +986,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
               allowLanTargets: ctx.scopes.allowLanTargets,
               ownerOnly: false,
             });
-            getOrCreateDriver(managed);
+            getOrCreateTabDriver(managed, sessionManager.getActiveTab(managed));
             return {
               session: sessionManager.toSummary(managed),
             } as ToolResponseMap[K];
@@ -901,210 +1011,358 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
             } as ToolResponseMap[K];
           }
 
+          case 'browser_tabs': {
+            const req = input as ToolRequestMap['browser_tabs'];
+            requireAgentAccessibleSession(req.sessionId);
+            const listed = sessionManager.listTabs(req.sessionId);
+            const response: BrowserTabsResponse = {
+              sessionId: req.sessionId,
+              activeTabId: listed.activeTabId,
+              tabs: listed.tabs,
+            };
+            return response as ToolResponseMap[K];
+          }
+
+          case 'browser_tab_new': {
+            const req = input as ToolRequestMap['browser_tab_new'];
+            const managed = requireAgentAccessibleSession(req.sessionId);
+            if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+              throw new ControlPlaneToolError(
+                'keeper_fill_active',
+                `Session '${req.sessionId}' is executing keeper_fill`,
+                { httpStatus: 409, retryable: true },
+              );
+            }
+            return (await withSessionExclusive(managed, async (_signal, controlEpoch) => {
+              try {
+                const opened = await sessionManager.openTab(req.sessionId, {
+                  ...(req.url !== undefined ? { url: req.url } : {}),
+                  ...(req.activate !== undefined ? { activate: req.activate } : {}),
+                });
+                const response: BrowserTabNewResponse = {
+                  sessionId: req.sessionId,
+                  tab: opened.tab,
+                  activeTabId: opened.activeTabId,
+                  tabs: opened.tabs,
+                  ariaEpoch: managed.ariaEpoch,
+                  controlEpoch,
+                };
+                return response;
+              } catch (err) {
+                const lastBlock =
+                  typeof err === 'object' && err !== null && 'lastMainFrameBlockReason' in err
+                    ? (err as { lastMainFrameBlockReason?: LastMainFrameBlockReason })
+                        .lastMainFrameBlockReason
+                    : undefined;
+                if (
+                  lastBlock &&
+                  now() - lastBlock.timestamp <= MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS &&
+                  isBlockedByClientError(err)
+                ) {
+                  const targetUrl = req.url ?? 'about:blank';
+                  if (lastBlock.reason === 'adblock_malware') {
+                    throw new ControlPlaneToolError(
+                      'adblock_malware_blocked',
+                      `Navigation to ${managed.redactor.scrubText(targetUrl)} blocked by Fish malware protection`,
+                      {
+                        httpStatus: 403,
+                        details: { url: managed.redactor.scrubText(targetUrl) },
+                      },
+                    );
+                  }
+                  throw new ControlPlaneToolError(
+                    'navigation_blocked',
+                    `Navigation to ${managed.redactor.scrubText(targetUrl)} blocked by security policy`,
+                    {
+                      httpStatus: 403,
+                      details: { url: managed.redactor.scrubText(targetUrl) },
+                    },
+                  );
+                }
+                throw err;
+              }
+            })) as ToolResponseMap[K];
+          }
+
+          case 'browser_tab_switch': {
+            const req = input as ToolRequestMap['browser_tab_switch'];
+            const managed = requireAgentAccessibleSession(req.sessionId);
+            if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+              throw new ControlPlaneToolError(
+                'keeper_fill_active',
+                `Session '${req.sessionId}' is executing keeper_fill`,
+                { httpStatus: 409, retryable: true },
+              );
+            }
+            return (await withSessionExclusive(managed, async (_signal, controlEpoch) => {
+              const switched = await sessionManager.activateTab(req.sessionId, req.tabId);
+              const response: BrowserTabSwitchResponse = {
+                sessionId: req.sessionId,
+                tab: switched.tab,
+                activeTabId: switched.activeTabId,
+                tabs: switched.tabs,
+                ariaEpoch: managed.ariaEpoch,
+                controlEpoch,
+              };
+              return response;
+            })) as ToolResponseMap[K];
+          }
+
+          case 'browser_tab_close': {
+            const req = input as ToolRequestMap['browser_tab_close'];
+            const managed = requireAgentAccessibleSession(req.sessionId);
+            if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+              throw new ControlPlaneToolError(
+                'keeper_fill_active',
+                `Session '${req.sessionId}' is executing keeper_fill`,
+                { httpStatus: 409, retryable: true },
+              );
+            }
+            return (await withSessionExclusive(managed, async (_signal, controlEpoch) => {
+              const closed = await sessionManager.closeTab(req.sessionId, req.tabId);
+              const response: BrowserTabCloseResponse = {
+                sessionId: req.sessionId,
+                closedTabId: closed.closedTabId,
+                activeTabId: closed.activeTabId,
+                tabs: closed.tabs,
+                ariaEpoch: managed.ariaEpoch,
+                controlEpoch,
+              };
+              return response;
+            })) as ToolResponseMap[K];
+          }
+
           case 'browser_navigate': {
             const req = input as ToolRequestMap['browser_navigate'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            managed.lastMainFrameBlockReason = null;
 
-            try {
-              const result = await driver.navigate({
-                url: req.url,
-                waitUntil: req.waitUntil,
-                timeoutMs: req.timeoutMs,
-              });
-              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-              return {
-                ...result,
-                state: managed.state,
-                needsHumanReason: managed.needsHumanReason,
-                ariaEpoch: managed.ariaEpoch,
-                controlEpoch: managed.lock.getControlEpoch(),
-              } as ToolResponseMap[K];
-            } catch (err) {
-              // Deterministic mapping of mainFrame adblock malware vs security block on ERR_BLOCKED_BY_CLIENT.
-              const lastBlock = sessionManager.getSession(req.sessionId)?.lastMainFrameBlockReason;
-              if (
-                lastBlock &&
-                now() - lastBlock.timestamp <= MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS &&
-                isBlockedByClientError(err)
-              ) {
-                managed.lastMainFrameBlockReason = null;
-                if (lastBlock.reason === 'adblock_malware') {
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              tab.lastMainFrameBlockReason = null;
+
+              try {
+                const result = await driver.navigate({
+                  url: req.url,
+                  waitUntil: req.waitUntil,
+                  timeoutMs: req.timeoutMs,
+                });
+                sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+                return {
+                  ...result,
+                  state: managed.state,
+                  needsHumanReason: managed.needsHumanReason,
+                  ariaEpoch: managed.ariaEpoch,
+                  controlEpoch: managed.lock.getControlEpoch(),
+                };
+              } catch (err) {
+                // Deterministic mapping of mainFrame adblock malware vs security block on ERR_BLOCKED_BY_CLIENT.
+                const lastBlock = tab.lastMainFrameBlockReason as LastMainFrameBlockReason | null;
+                if (
+                  lastBlock &&
+                  now() - lastBlock.timestamp <= MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS &&
+                  isBlockedByClientError(err)
+                ) {
+                  tab.lastMainFrameBlockReason = null;
+                  if (lastBlock.reason === 'adblock_malware') {
+                    throw new ControlPlaneToolError(
+                      'adblock_malware_blocked',
+                      `Navigation to ${managed.redactor.scrubText(req.url)} blocked by Fish malware protection`,
+                      {
+                        httpStatus: 403,
+                        details: { url: managed.redactor.scrubText(req.url) },
+                      },
+                    );
+                  }
                   throw new ControlPlaneToolError(
-                    'adblock_malware_blocked',
-                    `Navigation to ${managed.redactor.scrubText(req.url)} blocked by Fish malware protection`,
+                    'navigation_blocked',
+                    `Navigation to ${managed.redactor.scrubText(req.url)} blocked by security policy`,
                     {
                       httpStatus: 403,
                       details: { url: managed.redactor.scrubText(req.url) },
                     },
                   );
                 }
-                throw new ControlPlaneToolError(
-                  'navigation_blocked',
-                  `Navigation to ${managed.redactor.scrubText(req.url)} blocked by security policy`,
-                  {
-                    httpStatus: 403,
-                    details: { url: managed.redactor.scrubText(req.url) },
-                  },
-                );
-              }
 
-              if (
-                managed.state === 'needs_human' &&
-                (managed.needsHumanReason === 'tls_pin' ||
-                  managed.needsHumanReason === 'auth_401')
-              ) {
-                const response: BrowserNavigateResponse = {
-                  sessionId: req.sessionId,
-                  url: managed.redactor.scrubText(req.url),
-                  title: '',
-                  status: null,
-                  state: 'needs_human',
-                  needsHumanReason: managed.needsHumanReason,
-                  ariaEpoch: managed.ariaEpoch,
-                  controlEpoch: managed.lock.getControlEpoch(),
-                };
-                return response as ToolResponseMap[K];
+                if (
+                  managed.state === 'needs_human' &&
+                  (managed.needsHumanReason === 'tls_pin' ||
+                    managed.needsHumanReason === 'auth_401')
+                ) {
+                  const response: BrowserNavigateResponse = {
+                    sessionId: req.sessionId,
+                    url: managed.redactor.scrubText(req.url),
+                    title: '',
+                    status: null,
+                    state: 'needs_human',
+                    needsHumanReason: managed.needsHumanReason,
+                    ariaEpoch: managed.ariaEpoch,
+                    controlEpoch: managed.lock.getControlEpoch(),
+                  };
+                  return response;
+                }
+                throw err;
               }
-              throw err;
-            }
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_snapshot': {
             const req = input as ToolRequestMap['browser_snapshot'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const result = await driver.snapshot({
-              mode: req.interactiveOnly ? 'interactive' : 'full',
-              interactiveOnly: req.interactiveOnly,
-              maxChars: req.maxChars,
-              includeIframes: req.includeIframes,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return {
-              sessionId: result.sessionId,
-              url: result.url,
-              title: result.title,
-              ariaEpoch: managed.ariaEpoch,
-              controlEpoch: result.controlEpoch,
-              secretTainted: result.secretTainted,
-              truncated: result.truncated,
-              yaml: result.yaml,
-            } as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const result = await driver.snapshot({
+                mode: req.interactiveOnly ? 'interactive' : 'full',
+                interactiveOnly: req.interactiveOnly,
+                maxChars: req.maxChars,
+                includeIframes: req.includeIframes,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return {
+                sessionId: result.sessionId,
+                url: result.url,
+                title: result.title,
+                ariaEpoch: managed.ariaEpoch,
+                controlEpoch: result.controlEpoch,
+                secretTainted: result.secretTainted,
+                truncated: result.truncated,
+                yaml: result.yaml,
+              };
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_click': {
             const req = input as ToolRequestMap['browser_click'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const delta = await driver.click({
-              ref: req.ref,
-              epoch: req.epoch,
-              button: req.button,
-              clickCount: req.clickCount,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return delta as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const delta = await driver.click({
+                ref: req.ref,
+                epoch: req.epoch,
+                button: req.button,
+                clickCount: req.clickCount,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return delta;
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_type': {
             const req = input as ToolRequestMap['browser_type'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const delta = await driver.type({
-              ref: req.ref,
-              text: req.text,
-              epoch: req.epoch,
-              clear: req.clear,
-              submit: req.submit,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return delta as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const delta = await driver.type({
+                ref: req.ref,
+                text: req.text,
+                epoch: req.epoch,
+                clear: req.clear,
+                submit: req.submit,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return delta;
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_select': {
             const req = input as ToolRequestMap['browser_select'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const delta = await driver.select({
-              ref: req.ref,
-              values: req.values,
-              epoch: req.epoch,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return delta as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const delta = await driver.select({
+                ref: req.ref,
+                values: req.values,
+                epoch: req.epoch,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return delta;
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_press': {
             const req = input as ToolRequestMap['browser_press'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const delta = await driver.press({
-              key: req.key,
-              ref: req.ref,
-              epoch: req.epoch,
-              modifiers: req.modifiers,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return delta as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const delta = await driver.press({
+                key: req.key,
+                ref: req.ref,
+                epoch: req.epoch,
+                modifiers: req.modifiers,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return delta;
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_scroll': {
             const req = input as ToolRequestMap['browser_scroll'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const delta = await driver.scroll({
-              direction: req.direction,
-              amount: req.amount,
-              ref: req.ref,
-              epoch: req.epoch,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return delta as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const delta = await driver.scroll({
+                direction: req.direction,
+                amount: req.amount,
+                ref: req.ref,
+                epoch: req.epoch,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return delta;
+            })) as ToolResponseMap[K];
           }
 
           case 'browser_wait': {
             const req = input as ToolRequestMap['browser_wait'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            return (await driver.wait({
-              condition: req.condition,
-              timeoutMs: req.timeoutMs,
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              return await driver.wait({
+                condition: req.condition,
+                timeoutMs: req.timeoutMs,
+              });
             })) as ToolResponseMap[K];
           }
 
           case 'browser_screenshot': {
             const req = input as ToolRequestMap['browser_screenshot'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            return (await driver.screenshot({
-              fullPage: req.fullPage,
-              annotated: req.annotated,
-              format: req.format,
-              quality: req.quality,
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              return await driver.screenshot({
+                fullPage: req.fullPage,
+                annotated: req.annotated,
+                format: req.format,
+                quality: req.quality,
+              });
             })) as ToolResponseMap[K];
           }
 
           case 'browser_evaluate': {
             const req = input as ToolRequestMap['browser_evaluate'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            return (await driver.evaluate({
-              expression: req.expression,
-              awaitPromise: req.awaitPromise,
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              return await driver.evaluate({
+                expression: req.expression,
+                awaitPromise: req.awaitPromise,
+              });
             })) as ToolResponseMap[K];
           }
 
           case 'browser_fill_secret': {
             const req = input as ToolRequestMap['browser_fill_secret'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const targetEntry = managed.snapshotEngine.resolveRef(req.ref, req.epoch);
-            const submitEntry = req.submitRef
-              ? managed.snapshotEngine.resolveRef(req.submitRef, req.epoch)
-              : undefined;
 
-            // Lazy on-demand Keeper auto-pair before failing unpaired when credentials are absent.
+            // Lazy on-demand Keeper auto-pair BEFORE entering non-preemptible lock.
             let attemptedAutoPair = false;
             if (!keeperClient.hasCredentials()) {
               attemptedAutoPair = true;
@@ -1155,73 +1413,87 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
               },
             };
 
-            const wc = managed.window.webContents;
-            const isSubframeTarget =
-              targetEntry.ref.startsWith('@f') || Boolean(targetEntry.cdpSessionId);
+            // Acquire non-preemptible lock ONCE at the outer boundary, resolve activeTab + refs INSIDE,
+            // and pass the pass-through SessionLock adapter into fillSecret (zero self-deadlock!).
+            return (await withSessionExclusive(
+              managed,
+              async (_signal, controlEpoch) => {
+                const tab = sessionManager.getActiveTab(managed);
+                const targetEntry = tab.snapshotEngine.resolveRef(req.ref, req.epoch);
+                const submitEntry = req.submitRef
+                  ? tab.snapshotEngine.resolveRef(req.submitRef, req.epoch)
+                  : undefined;
 
-            // State transitions (`keeper_fill` -> `idle`) occur strictly inside nonPreemptible lock!
-            const filled = await secretInjector.fillSecret({
-              cdp: managed.cdp,
-              redactor: managed.redactor,
-              lock: createStateTrackingLock(managed),
-              consumer: recoveringConsumer,
-              target: {
-                ref: targetEntry.ref,
-                backendNodeId: targetEntry.backendNodeId,
-                frameId: targetEntry.frameId,
-                cdpSessionId: targetEntry.cdpSessionId,
-              },
-              secretRef: req.secretRef,
-              clear: req.clear,
-              submitRef: submitEntry
-                ? {
-                    ref: submitEntry.ref,
-                    backendNodeId: submitEntry.backendNodeId,
-                    frameId: submitEntry.frameId,
-                    cdpSessionId: submitEntry.cdpSessionId,
-                  }
-                : undefined,
-              expectedField: req.expectedField,
-              screencast: {
-                pause: () => screencastManager.setKeeperFillActive(req.sessionId, true),
-                resume: () => screencastManager.setKeeperFillActive(req.sessionId, false),
-              },
-              insertUserCss:
-                isSubframeTarget || !wc.insertCSS
-                  ? undefined
-                  : async (css: string) => {
-                      if (!wc.isDestroyed()) {
-                        await wc.insertCSS!(css, { cssOrigin: 'user' });
+                const wc = tab.window.webContents;
+                const isSubframeTarget =
+                  targetEntry.ref.startsWith('@f') || Boolean(targetEntry.cdpSessionId);
+
+                const filled = await secretInjector.fillSecret({
+                  cdp: tab.cdp,
+                  redactor: tab.tabRedactor,
+                  lock: createPassThroughLock(managed),
+                  consumer: recoveringConsumer,
+                  target: {
+                    ref: targetEntry.ref,
+                    backendNodeId: targetEntry.backendNodeId,
+                    frameId: targetEntry.frameId,
+                    cdpSessionId: targetEntry.cdpSessionId,
+                  },
+                  secretRef: req.secretRef,
+                  clear: req.clear,
+                  submitRef: submitEntry
+                    ? {
+                        ref: submitEntry.ref,
+                        backendNodeId: submitEntry.backendNodeId,
+                        frameId: submitEntry.frameId,
+                        cdpSessionId: submitEntry.cdpSessionId,
                       }
-                    },
-            });
+                    : undefined,
+                  expectedField: req.expectedField,
+                  screencast: {
+                    pause: () => screencastManager.setKeeperFillActive(req.sessionId, true),
+                    resume: () => screencastManager.setKeeperFillActive(req.sessionId, false),
+                  },
+                  insertUserCss:
+                    isSubframeTarget || !wc.insertCSS
+                      ? undefined
+                      : async (css: string) => {
+                          if (!wc.isDestroyed()) {
+                            await wc.insertCSS!(css, { cssOrigin: 'user' });
+                          }
+                        },
+                });
 
-            const nextAriaEpoch = sessionManager.bumpAriaEpoch(req.sessionId);
-            sessionManager.emitSessionActivity(
-              req.sessionId,
-              'keeper_fill',
-              `Filled Keeper ${filled.field} credential on ${filled.origin}`,
-              {
-                field: filled.field,
-                origin: filled.origin,
-                submitted: filled.submitted,
-                secretTainted: filled.tabTainted,
+                const nextAriaEpoch = sessionManager.bumpAriaEpoch(req.sessionId);
+                sessionManager.emitSessionActivity(
+                  req.sessionId,
+                  'keeper_fill',
+                  `Filled Keeper ${filled.field} credential on ${filled.origin}`,
+                  {
+                    field: filled.field,
+                    origin: filled.origin,
+                    submitted: filled.submitted,
+                    secretTainted: filled.tabTainted,
+                    tabId: tab.tabId,
+                  },
+                );
+
+                const response: BrowserFillSecretResponse = {
+                  sessionId: req.sessionId,
+                  filled: true,
+                  submitted: filled.submitted,
+                  field: filled.field,
+                  origin: filled.origin,
+                  secretTainted: true,
+                  url: wc.isDestroyed() ? '' : managed.redactor.scrubText(wc.getURL()),
+                  title: wc.isDestroyed() ? '' : managed.redactor.scrubText(wc.getTitle()),
+                  ariaEpoch: nextAriaEpoch,
+                  controlEpoch,
+                };
+                return response;
               },
-            );
-
-            const response: BrowserFillSecretResponse = {
-              sessionId: req.sessionId,
-              filled: true,
-              submitted: filled.submitted,
-              field: filled.field,
-              origin: filled.origin,
-              secretTainted: true,
-              url: wc.isDestroyed() ? '' : managed.redactor.scrubText(wc.getURL()),
-              title: wc.isDestroyed() ? '' : managed.redactor.scrubText(wc.getTitle()),
-              ariaEpoch: nextAriaEpoch,
-              controlEpoch: managed.lock.getControlEpoch(),
-            };
-            return response as ToolResponseMap[K];
+              { nonPreemptible: true },
+            )) as ToolResponseMap[K];
           }
 
           case 'browser_ask_human': {
@@ -1333,14 +1605,17 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
           case 'browser_upload_file': {
             const req = input as ToolRequestMap['browser_upload_file'];
             const managed = requireAgentAccessibleSession(req.sessionId);
-            const driver = getOrCreateDriver(managed);
-            const res = await driver.uploadFile({
-              ref: req.ref,
-              filePaths: req.filePaths,
-              epoch: req.epoch,
-            });
-            sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
-            return res as ToolResponseMap[K];
+            return (await withSessionExclusive(managed, async () => {
+              const tab = sessionManager.getActiveTab(managed);
+              const driver = getOrCreateTabDriver(managed, tab);
+              const res = await driver.uploadFile({
+                ref: req.ref,
+                filePaths: req.filePaths,
+                epoch: req.epoch,
+              });
+              sessionManager.syncAriaEpochFromSnapshotEngine(managed.sessionId);
+              return res;
+            })) as ToolResponseMap[K];
           }
 
           default:
@@ -1350,6 +1625,60 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
         throw mapToolError(err);
       }
     },
+  };
+
+  /**
+   * Executes a mutating Owner HTTP tab/navigation operation with strict lock gating:
+   * - Rejects `409 keeper_fill_active` and `409 human_control_active`.
+   * - When `!isPaused()`, runs via raw `managed.lock.withExclusive` (preserving `needs_human` state);
+   *   if `SessionLockError('session_paused')` races while `!isHumanControl() && !isNonPreemptibleActive()`,
+   *   falls back cleanly so paused Owner operations never spuriously fail.
+   */
+  const runOwnerMutatingSessionOp = async <T>(
+    sessionId: SessionId,
+    fn: (managed: ManagedAgentSession) => Promise<T>,
+  ): Promise<T> => {
+    const managed = sessionManager.getSession(sessionId);
+    if (!managed) {
+      const existingSummary = sessionManager.getSessionSummary(sessionId);
+      if (existingSummary?.state === 'closed') {
+        throw new OwnerPlaneError('session_closed', `Session '${sessionId}' is already closed`);
+      }
+      throw new OwnerPlaneError('session_not_found', `Session '${sessionId}' not found`);
+    }
+
+    if (managed.lock.isNonPreemptibleActive() || managed.state === 'keeper_fill') {
+      throw new OwnerPlaneError(
+        'keeper_fill_active',
+        `Cannot mutate session '${sessionId}' while keeper_fill is active`,
+        { retryable: true },
+      );
+    }
+    if (managed.lock.isHumanControl() || managed.state === 'human_control') {
+      throw new OwnerPlaneError(
+        'human_control_active',
+        `Cannot mutate session '${sessionId}' over HTTP while human control is active`,
+        { retryable: true },
+      );
+    }
+
+    if (managed.lock.isPaused()) {
+      return await fn(managed);
+    }
+
+    try {
+      return await managed.lock.withExclusive(async () => await fn(managed));
+    } catch (err) {
+      if (
+        err instanceof SessionLockError &&
+        err.code === 'session_paused' &&
+        !managed.lock.isHumanControl() &&
+        !managed.lock.isNonPreemptibleActive()
+      ) {
+        return await fn(managed);
+      }
+      throw err;
+    }
   };
 
   const ownerBackend: OwnerPlaneBackend = {
@@ -1390,6 +1719,62 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
 
     async resumeSession(sessionId) {
       return await sessionManager.resumeSession(sessionId);
+    },
+
+    listTabs(sessionId) {
+      return sessionManager.listTabs(sessionId);
+    },
+
+    async openTab(sessionId, input) {
+      return await runOwnerMutatingSessionOp(sessionId, async (managed) => {
+        try {
+          return await sessionManager.openTab(sessionId, {
+            url: input.url,
+            activate: input.activate,
+          });
+        } catch (err) {
+          const lastBlock =
+            typeof err === 'object' && err !== null && 'lastMainFrameBlockReason' in err
+              ? (err as { lastMainFrameBlockReason?: LastMainFrameBlockReason })
+                  .lastMainFrameBlockReason
+              : undefined;
+          if (
+            lastBlock &&
+            now() - lastBlock.timestamp <= MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS &&
+            isBlockedByClientError(err)
+          ) {
+            throw new OwnerPlaneError(
+              'forbidden',
+              `Navigation to ${managed.redactor.scrubText(input.url)} blocked by ${
+                lastBlock.reason === 'adblock_malware' ? 'malware protection' : 'security policy'
+              }`,
+              { details: { reason: lastBlock.reason } },
+            );
+          }
+          throw err;
+        }
+      });
+    },
+
+    async activateTab(sessionId, tabId) {
+      return await runOwnerMutatingSessionOp(
+        sessionId,
+        async () => await sessionManager.activateTab(sessionId, tabId),
+      );
+    },
+
+    async closeTab(sessionId, tabId) {
+      return await runOwnerMutatingSessionOp(
+        sessionId,
+        async () => await sessionManager.closeTab(sessionId, tabId),
+      );
+    },
+
+    async navigateSession(sessionId, input) {
+      return await runOwnerMutatingSessionOp(
+        sessionId,
+        async () => await sessionManager.navigateActiveTab(sessionId, input),
+      );
     },
 
     listTlsPins() {
@@ -1611,10 +1996,8 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
       ]);
 
       await sessionManager.closeAllSessions();
-      for (const driver of drivers.values()) {
-        driver.dispose();
-      }
-      drivers.clear();
+      sessionManager.dispose();
+      activeLockContexts.clear();
 
       keeperClient.dispose();
 
