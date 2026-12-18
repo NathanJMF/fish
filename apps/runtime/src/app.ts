@@ -150,13 +150,13 @@ async function startDaemon(): Promise<void> {
     `[fish] Headless runtime ready (nodeId=${fishConfig.nodeId}, agent=${started.agentAddress.url}, owner=${started.ownerAddress.url}, certSha256=${started.certSha256})\n`,
   );
 
-  // Best-effort non-blocking Keeper auto-pair on startup.
-  void runtime.attemptKeeperAutoPair().then((paired) => {
-    if (paired) {
+  // Best-effort non-blocking Keeper auto-pair with automatic backoff retries while unpaired.
+  runtime.startKeeperAutoPairLoop({
+    onPaired: () => {
       process.stderr.write(
         `[fish:keeper] Auto-paired consumer "${fishConfig.keeperConsumerId}" in RAM\n`,
       );
-    }
+    },
   });
 }
 

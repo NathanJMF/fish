@@ -37,7 +37,11 @@ import {
   SecretInjectionError,
   TaintedSessionError,
   ZeroLeakSecretInjector,
+  scrubKeeperStatusMessage,
   tryAutoPairWithKeeper,
+  type KeeperAutoPairOptions,
+  type KeeperAutoPairResult,
+  type SecretRedeemer,
 } from '@fish/keeper-bridge';
 import {
   OWNER_PROTOCOL_MAJOR,
@@ -85,8 +89,15 @@ export * from './owner-takeover.js';
 export * from './owner-ws-hub.js';
 export * from './discovery-announcer.js';
 
-export const FISH_RUNTIME_VERSION = '0.2.1';
+export const FISH_RUNTIME_VERSION = '0.2.2';
 export const DEFAULT_ADBLOCK_AUTO_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_KEEPER_AUTO_PAIR_TIMEOUT_MS = 2_000;
+export const DEFAULT_KEEPER_AUTO_PAIR_BACKOFF_MS: readonly number[] = [
+  5_000,
+  15_000,
+  30_000,
+  60_000,
+];
 const MAX_ACTIVITY_HISTORY = 500;
 const MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS = 15_000;
 
@@ -199,6 +210,12 @@ export interface CreateFishRuntimeOptions {
   adblockRefresher?: AdblockRefresher;
   keeperClient?: KeeperConsumerClient;
   secretInjector?: ZeroLeakSecretInjector;
+  /** Optional override for Keeper broker auto-pair IPC (primarily for unit/integration tests). */
+  keeperAutoPairFn?: (options?: KeeperAutoPairOptions) => Promise<KeeperAutoPairResult>;
+  /** Optional override for background Keeper auto-pair retry backoff schedule (default: 5s -> 15s -> 30s -> 60s). */
+  keeperAutoPairBackoffMs?: readonly number[];
+  /** Optional override for per-attempt Keeper auto-pair IPC timeout (default: 2000ms). */
+  keeperAutoPairTimeoutMs?: number;
   agentTokenStore?: AgentTokenStore;
   ownerTokenStore?: OwnerTokenStore;
   ownerTlsIdentity?: OwnerTlsIdentity;
@@ -253,6 +270,8 @@ export interface FishRuntimeController {
   getNodeInfo(): OwnerNodeInfo;
   getRecentActivity(options?: { sessionId?: SessionId; limit?: number }): ActivityEvent[];
   attemptKeeperAutoPair(timeoutMs?: number): Promise<boolean>;
+  startKeeperAutoPairLoop(options?: { timeoutMs?: number; onPaired?: () => void }): void;
+  stopKeeperAutoPairLoop(): void;
 }
 
 function bootstrapPersistedToken(params: {
@@ -310,7 +329,7 @@ function mapToolError(err: unknown): ControlPlaneToolError {
     });
   }
   if (err instanceof KeeperConsumerError) {
-    return new ControlPlaneToolError('keeper_error', err.message, {
+    return new ControlPlaneToolError('keeper_error', scrubKeeperStatusMessage(err.message), {
       details: { keeperCode: err.code },
     });
   }
@@ -366,6 +385,195 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
   const pinStore = new LanTlsPinStore({ now });
   const keeperClient = options.keeperClient ?? new KeeperConsumerClient();
   const secretInjector = options.secretInjector ?? new ZeroLeakSecretInjector();
+  const keeperAutoPairFn = options.keeperAutoPairFn ?? tryAutoPairWithKeeper;
+  const rawBackoff = options.keeperAutoPairBackoffMs;
+  const keeperAutoPairBackoffMs =
+    rawBackoff &&
+    rawBackoff.length > 0 &&
+    rawBackoff.every((ms) => typeof ms === 'number' && Number.isFinite(ms) && ms > 0)
+      ? [...rawBackoff]
+      : [...DEFAULT_KEEPER_AUTO_PAIR_BACKOFF_MS];
+
+  let runtimeStopped = false;
+  let keeperPairGeneration = 0;
+  let keeperCredentialEpoch = 0;
+  let inFlightAutoPair: Promise<boolean> | null = null;
+  let inFlightAutoPairGeneration = -1;
+  let keeperAutoPairLoopActive = false;
+  let keeperAutoPairTimer: ReturnType<typeof setTimeout> | null = null;
+  let keeperAutoPairBackoffIndex = 0;
+  let keeperAutoPairLoopTimeoutMs =
+    typeof options.keeperAutoPairTimeoutMs === 'number' &&
+    Number.isFinite(options.keeperAutoPairTimeoutMs) &&
+    options.keeperAutoPairTimeoutMs > 0
+      ? options.keeperAutoPairTimeoutMs
+      : DEFAULT_KEEPER_AUTO_PAIR_TIMEOUT_MS;
+  let onKeeperPairedCallback: (() => void) | undefined;
+
+  const clearKeeperAutoPairTimer = (): void => {
+    if (keeperAutoPairTimer !== null) {
+      clearTimeout(keeperAutoPairTimer);
+      keeperAutoPairTimer = null;
+    }
+  };
+
+  const stopKeeperAutoPairLoop = (): void => {
+    keeperAutoPairLoopActive = false;
+    clearKeeperAutoPairTimer();
+    keeperAutoPairBackoffIndex = 0;
+  };
+
+  const scheduleNextKeeperAutoPairRetry = (): void => {
+    if (
+      runtimeStopped ||
+      !keeperAutoPairLoopActive ||
+      keeperClient.hasCredentials() ||
+      keeperAutoPairTimer !== null
+    ) {
+      return;
+    }
+    const delayIndex = Math.min(keeperAutoPairBackoffIndex, keeperAutoPairBackoffMs.length - 1);
+    const delayMs = keeperAutoPairBackoffMs[delayIndex] ?? 60_000;
+    keeperAutoPairBackoffIndex = Math.min(
+      keeperAutoPairBackoffIndex + 1,
+      keeperAutoPairBackoffMs.length - 1,
+    );
+    const generationAtSchedule = keeperPairGeneration;
+    keeperAutoPairTimer = setTimeout(() => {
+      keeperAutoPairTimer = null;
+      if (
+        runtimeStopped ||
+        !keeperAutoPairLoopActive ||
+        keeperPairGeneration !== generationAtSchedule ||
+        keeperClient.hasCredentials()
+      ) {
+        return;
+      }
+      void attemptKeeperAutoPair(keeperAutoPairLoopTimeoutMs).then((paired) => {
+        if (
+          !paired &&
+          !runtimeStopped &&
+          keeperAutoPairLoopActive &&
+          keeperPairGeneration === generationAtSchedule &&
+          !keeperClient.hasCredentials()
+        ) {
+          scheduleNextKeeperAutoPairRetry();
+        }
+      });
+    }, delayMs);
+    keeperAutoPairTimer.unref?.();
+  };
+
+  const attemptKeeperAutoPair = (timeoutMs = keeperAutoPairLoopTimeoutMs): Promise<boolean> => {
+    if (runtimeStopped) {
+      return Promise.resolve(false);
+    }
+    if (inFlightAutoPair !== null && inFlightAutoPairGeneration === keeperPairGeneration) {
+      return inFlightAutoPair;
+    }
+    const prevInFlight = inFlightAutoPair;
+    const generationAtStart = keeperPairGeneration;
+    let promise: Promise<boolean> | null = null;
+    promise = (async (): Promise<boolean> => {
+      // Ensure `inFlightAutoPair = promise` executes before `finally` even if keeperAutoPairFn throws synchronously.
+      await Promise.resolve();
+      try {
+        if (prevInFlight !== null) {
+          await prevInFlight.catch(() => false);
+          if (runtimeStopped || keeperPairGeneration !== generationAtStart) {
+            return false;
+          }
+        }
+        const res = await keeperAutoPairFn({
+          consumerId: config.keeperConsumerId,
+          exePath: process.execPath,
+          timeoutMs,
+        });
+        if (runtimeStopped || keeperPairGeneration !== generationAtStart) {
+          return false;
+        }
+        const checkedAt = new Date(now()).toISOString();
+        if (res.ok) {
+          keeperClient.setCredentials(res.consumerId, res.consumerSecret, { checkedAt });
+          keeperCredentialEpoch += 1;
+          clearKeeperAutoPairTimer();
+          keeperAutoPairBackoffIndex = 0;
+          if (onKeeperPairedCallback) {
+            try {
+              onKeeperPairedCallback();
+            } catch {
+              // Ignore observer callback errors.
+            }
+          }
+          return true;
+        }
+        const failureMsg = res.reason?.trim() || `Keeper auto-pair failed (${res.code})`;
+        keeperClient.recordAutoPairFailure(failureMsg, checkedAt);
+        return false;
+      } catch (err) {
+        if (!runtimeStopped && keeperPairGeneration === generationAtStart) {
+          const checkedAt = new Date(now()).toISOString();
+          const msg = err instanceof Error ? err.message : String(err);
+          keeperClient.recordAutoPairFailure(msg || 'Keeper auto-pair failed', checkedAt);
+        }
+        return false;
+      } finally {
+        if (inFlightAutoPair === promise) {
+          inFlightAutoPair = null;
+          inFlightAutoPairGeneration = -1;
+        }
+      }
+    })();
+    inFlightAutoPair = promise;
+    inFlightAutoPairGeneration = generationAtStart;
+    return promise;
+  };
+
+  const startKeeperAutoPairLoop = (loopOpts?: {
+    timeoutMs?: number;
+    onPaired?: () => void;
+  }): void => {
+    if (runtimeStopped) {
+      return;
+    }
+    if (
+      typeof loopOpts?.timeoutMs === 'number' &&
+      Number.isFinite(loopOpts.timeoutMs) &&
+      loopOpts.timeoutMs > 0
+    ) {
+      keeperAutoPairLoopTimeoutMs = loopOpts.timeoutMs;
+    }
+    if (loopOpts?.onPaired !== undefined) {
+      onKeeperPairedCallback = loopOpts.onPaired;
+    }
+    if (keeperClient.hasCredentials()) {
+      keeperAutoPairLoopActive = true;
+      clearKeeperAutoPairTimer();
+      keeperAutoPairBackoffIndex = 0;
+      return;
+    }
+    const alreadyActive = keeperAutoPairLoopActive;
+    keeperAutoPairLoopActive = true;
+    const hasCurrentGenInFlight =
+      inFlightAutoPair !== null && inFlightAutoPairGeneration === keeperPairGeneration;
+    if (alreadyActive && (hasCurrentGenInFlight || keeperAutoPairTimer !== null)) {
+      return;
+    }
+    clearKeeperAutoPairTimer();
+    keeperAutoPairBackoffIndex = 0;
+    const generationAtStart = keeperPairGeneration;
+    void attemptKeeperAutoPair(keeperAutoPairLoopTimeoutMs).then((paired) => {
+      if (
+        !paired &&
+        !runtimeStopped &&
+        keeperAutoPairLoopActive &&
+        keeperPairGeneration === generationAtStart &&
+        !keeperClient.hasCredentials()
+      ) {
+        scheduleNextKeeperAutoPairRetry();
+      }
+    });
+  };
 
   const activityHistory: ActivityEvent[] = [];
   const recordActivity = (event: ActivityEvent): void => {
@@ -896,6 +1104,57 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
               ? managed.snapshotEngine.resolveRef(req.submitRef, req.epoch)
               : undefined;
 
+            // Lazy on-demand Keeper auto-pair before failing unpaired when credentials are absent.
+            let attemptedAutoPair = false;
+            if (!keeperClient.hasCredentials()) {
+              attemptedAutoPair = true;
+              await attemptKeeperAutoPair();
+            }
+
+            // Single-retry recovery for broken pipe / stale RAM credentials after a Keeper restart.
+            const recoveringConsumer: SecretRedeemer = {
+              redeem: async (redeemParams) => {
+                const epochBeforeRedeem = keeperCredentialEpoch;
+                try {
+                  return await keeperClient.redeem(redeemParams);
+                } catch (err) {
+                  const isRecoverable =
+                    err instanceof KeeperConsumerError &&
+                    (err.code === 'unpaired' ||
+                      err.code === 'pipe_unreachable' ||
+                      err.code === 'unauthorized');
+                  if (!isRecoverable || attemptedAutoPair || runtimeStopped) {
+                    throw err;
+                  }
+                  attemptedAutoPair = true;
+
+                  if (keeperCredentialEpoch !== epochBeforeRedeem && keeperClient.hasCredentials()) {
+                    return await keeperClient.redeem(redeemParams);
+                  }
+
+                  const generationBeforeRepair = keeperPairGeneration;
+                  if (keeperCredentialEpoch === epochBeforeRedeem && keeperClient.hasCredentials()) {
+                    keeperClient.clearCredentials();
+                  }
+
+                  const repaired = await attemptKeeperAutoPair();
+                  if (!repaired || !keeperClient.hasCredentials()) {
+                    if (
+                      !runtimeStopped &&
+                      keeperAutoPairLoopActive &&
+                      keeperPairGeneration === generationBeforeRepair &&
+                      !keeperClient.hasCredentials()
+                    ) {
+                      scheduleNextKeeperAutoPairRetry();
+                    }
+                    throw err;
+                  }
+
+                  return await keeperClient.redeem(redeemParams);
+                }
+              },
+            };
+
             const wc = managed.window.webContents;
             const isSubframeTarget =
               targetEntry.ref.startsWith('@f') || Boolean(targetEntry.cdpSessionId);
@@ -905,7 +1164,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
               cdp: managed.cdp,
               redactor: managed.redactor,
               lock: createStateTrackingLock(managed),
-              consumer: keeperClient,
+              consumer: recoveringConsumer,
               target: {
                 ref: targetEntry.ref,
                 backendNodeId: targetEntry.backendNodeId,
@@ -1093,19 +1352,6 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     },
   };
 
-  const attemptKeeperAutoPair = async (timeoutMs = 2_000): Promise<boolean> => {
-    const res = await tryAutoPairWithKeeper({
-      consumerId: config.keeperConsumerId,
-      exePath: process.execPath,
-      timeoutMs,
-    });
-    if (res.ok) {
-      keeperClient.setCredentials(res.consumerId, res.consumerSecret);
-      return true;
-    }
-    return false;
-  };
-
   const ownerBackend: OwnerPlaneBackend = {
     getInfo() {
       return getNodeInfo();
@@ -1173,6 +1419,8 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     },
 
     clearKeeper() {
+      keeperPairGeneration += 1;
+      stopKeeperAutoPairLoop();
       keeperClient.clearCredentials();
       return keeperClient.getPairStatus();
     },
@@ -1289,6 +1537,8 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     getNodeInfo,
     getRecentActivity,
     attemptKeeperAutoPair,
+    startKeeperAutoPairLoop,
+    stopKeeperAutoPairLoop,
 
     async start(): Promise<StartedFishRuntime> {
       const agentAddress = await agentServer.start();
@@ -1343,6 +1593,9 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
     },
 
     async stop(): Promise<void> {
+      runtimeStopped = true;
+      keeperPairGeneration += 1;
+      stopKeeperAutoPairLoop();
       if (adblockAutoRefreshTimer !== null) {
         clearInterval(adblockAutoRefreshTimer);
         adblockAutoRefreshTimer = null;

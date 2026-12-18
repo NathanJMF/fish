@@ -4,12 +4,14 @@
 
 .DESCRIPTION
   Registers an interactive user-logon Scheduled Task named "FishRuntime" (configurable)
-  with no execution time limit (PT0S), automatic restart (999 retries at 1-minute intervals),
+  with a configurable logon delay (default: PT1M / 60 seconds so Keeper initializes first),
+  no execution time limit (PT0S), automatic restart (999 retries at 1-minute intervals),
   battery-safe execution, and zero hardcoded user paths.
 
 .EXAMPLE
   .\install-task.ps1
   .\install-task.ps1 -ExecutablePath "$env:LOCALAPPDATA\Programs\fish-runtime\fish-runtime.exe" -StartNow
+  .\install-task.ps1 -LogonDelay (New-TimeSpan -Seconds 30) -StartNow
   .\install-task.ps1 -Uninstall
 #>
 
@@ -20,6 +22,8 @@ param(
   [string]$ExecutablePath = (Join-Path $env:LOCALAPPDATA 'Programs\fish-runtime\fish-runtime.exe'),
 
   [string]$Arguments = '',
+
+  [TimeSpan]$LogonDelay = (New-TimeSpan -Seconds 60),
 
   [switch]$StartNow,
 
@@ -47,6 +51,14 @@ if ($Uninstall) {
 
 if (-not $ExecutablePath) {
   throw 'ExecutablePath must not be empty.'
+}
+
+if ($LogonDelay -lt [TimeSpan]::Zero) {
+  throw 'LogonDelay must be greater than or equal to 00:00:00.'
+}
+
+if (($LogonDelay.Ticks % [TimeSpan]::TicksPerSecond) -ne 0) {
+  throw 'LogonDelay must be specified in whole seconds (Task Scheduler does not accept fractional seconds).'
 }
 
 if (-not $PSBoundParameters.ContainsKey('ExecutablePath') -and -not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
@@ -78,6 +90,11 @@ if ($Arguments) {
 
 $action = New-ScheduledTaskAction @actionParams
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+$logonDelayIso = 'PT0S'
+if ($LogonDelay -gt [TimeSpan]::Zero) {
+  $logonDelayIso = [System.Xml.XmlConvert]::ToString($LogonDelay)
+  $trigger.Delay = $logonDelayIso
+}
 $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
 
 $settings = New-ScheduledTaskSettingsSet `
@@ -105,7 +122,7 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register scheduled task for '$resolvedEx
     -Description $description `
     -Force | Out-Null
 
-  Write-Host "Registered scheduled task '$TaskName' for $currentUser -> $resolvedExe"
+  Write-Host "Registered scheduled task '$TaskName' for $currentUser -> $resolvedExe (LogonDelay=$logonDelayIso)"
 
   if ($StartNow) {
     Start-ScheduledTask -TaskName $TaskName

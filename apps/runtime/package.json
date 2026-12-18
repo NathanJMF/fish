@@ -1,6 +1,6 @@
 {
   "name": "@fish/runtime",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Headless Keeper-native Agent Browser Runtime with LAN TLS and native ad/malvertising blocking",
   "homepage": "https://example.invalid/fish",

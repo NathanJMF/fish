@@ -19,6 +19,62 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
+const MAX_STATUS_ERROR_CHARS = 240;
+
+const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\bkpref_[0-9a-fA-F]+\b/g,
+  /\bftk_[0-9a-fA-F]+\b/g,
+  /\bfown_[0-9a-fA-F]+\b/g,
+  /\bkcs_[A-Za-z0-9_-]+\b/g,
+  /\bkpsec_[A-Za-z0-9_-]+\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /(?:["'])?\b(consumer_secret|consumerSecret|secret_ref|secretRef|value_b64|value_base64|authorization|password|token)\b(?:["'])?\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi,
+  /(?<![A-Za-z0-9/_\\.-])(?:[0-9a-fA-F]{32,}|[A-Za-z0-9+/]{32,}={0,2})(?![A-Za-z0-9/_\\.-])/g,
+];
+
+/**
+ * Scrubs Keeper status / transport error messages so opaque secretRefs, consumer secrets,
+ * bearer tokens, and raw credential material can never leak into `keeperStatus.errorMessage`
+ * or tool error responses.
+ */
+export function scrubKeeperStatusMessage(
+  raw: string,
+  activeSecret?: Buffer | string | null | ReadonlyArray<Buffer | string | null | undefined>,
+): string {
+  let cleaned = typeof raw === 'string' ? raw : String(raw ?? '');
+
+  const secrets = Array.isArray(activeSecret) ? activeSecret : [activeSecret];
+  for (const secretItem of secrets) {
+    if (!secretItem) continue;
+    const secretText =
+      typeof secretItem === 'string' ? secretItem : secretItem.toString('utf8');
+    if (secretText.length >= 4) {
+      cleaned = cleaned.split(secretText).join('[REDACTED]');
+    }
+  }
+
+  for (const pattern of SENSITIVE_TOKEN_PATTERNS) {
+    cleaned = cleaned.replace(pattern, (...args: unknown[]) => {
+      const full = String(args[0] ?? '');
+      if (/^Bearer\s+/i.test(full)) {
+        return 'Bearer [REDACTED]';
+      }
+      if (typeof args[1] === 'string' && typeof args[2] === 'string') {
+        return `${args[1]}${args[2]}[REDACTED]`;
+      }
+      return '[REDACTED]';
+    });
+  }
+
+  cleaned = cleaned.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (cleaned.length === 0) {
+    return 'Keeper operation failed';
+  }
+  if (cleaned.length > MAX_STATUS_ERROR_CHARS) {
+    return `${cleaned.slice(0, MAX_STATUS_ERROR_CHARS - 3)}...`;
+  }
+  return cleaned;
+}
 
 export type KeeperConsumerErrorCode =
   | ConsumerRedeemErrorCode
@@ -226,7 +282,11 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
     return resolveDefaultConsumerPipePath({ ownerSid: this.ownerSid });
   }
 
-  public setCredentials(consumerId: string, consumerSecret: string | Uint8Array): void {
+  public setCredentials(
+    consumerId: string,
+    consumerSecret: string | Uint8Array,
+    options?: { checkedAt?: string },
+  ): void {
     const trimmedId = consumerId.trim();
     if (trimmedId.length === 0 || trimmedId.length > 128 || trimmedId.includes('\0')) {
       throw new KeeperConsumerError(
@@ -251,12 +311,18 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
     this.zeroizeCredentialBuffers();
     this.consumerIdBuf = Buffer.from(trimmedId, 'utf8');
     this.consumerSecretBuf = secretCopy;
+    this.lastCheckedAt = options?.checkedAt ?? new Date().toISOString();
     this.lastError = null;
 
     if (!this.exitHandlerRegistered) {
       process.once('exit', this.onProcessExit);
       this.exitHandlerRegistered = true;
     }
+  }
+
+  public recordAutoPairFailure(errorMessage: string, checkedAt?: string): void {
+    this.lastCheckedAt = checkedAt ?? new Date().toISOString();
+    this.lastError = scrubKeeperStatusMessage(errorMessage, this.consumerSecretBuf);
   }
 
   public hasCredentials(): boolean {
@@ -269,6 +335,7 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
 
   public clearCredentials(): void {
     this.zeroizeCredentialBuffers();
+    this.lastError = null;
     if (this.exitHandlerRegistered) {
       process.off('exit', this.onProcessExit);
       this.exitHandlerRegistered = false;
@@ -323,7 +390,21 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
       secret_ref: req.secret_ref,
     };
 
-    const rawResponse = await this.sendNdjsonRequest(wirePayload);
+    let rawResponse: unknown;
+    try {
+      rawResponse = await this.sendNdjsonRequest(wirePayload);
+    } catch (err) {
+      this.lastCheckedAt = new Date().toISOString();
+      const scrubbed = scrubKeeperStatusMessage(
+        err instanceof Error ? err.message : 'Keeper Consumer Pipe request failed',
+        [req.consumer_secret, req.secret_ref, this.consumerSecretBuf],
+      );
+      this.lastError = scrubbed;
+      throw new KeeperConsumerError(
+        err instanceof KeeperConsumerError ? err.code : 'pipe_unreachable',
+        scrubbed,
+      );
+    }
     this.lastCheckedAt = new Date().toISOString();
 
     const normalized = normalizeWireResponse(rawResponse);
@@ -349,7 +430,16 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
       }
       this.lastError = null;
     } else {
-      this.lastError = response.message;
+      const scrubbedMessage = scrubKeeperStatusMessage(response.message, [
+        req.consumer_secret,
+        req.secret_ref,
+        this.consumerSecretBuf,
+      ]);
+      this.lastError = scrubbedMessage;
+      return {
+        ...response,
+        message: scrubbedMessage,
+      };
     }
 
     return response;
@@ -388,7 +478,10 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
     });
 
     if (!response.ok) {
-      throw new KeeperConsumerError(response.error_code, response.message);
+      throw new KeeperConsumerError(
+        response.error_code,
+        scrubKeeperStatusMessage(response.message, this.consumerSecretBuf),
+      );
     }
 
     const valueBuf = decodeBase64StrictToBuffer(response.value_b64);
@@ -425,7 +518,10 @@ export class KeeperConsumerClient implements ConsumerPipeTransport, SecretRedeem
       return { ok: false };
     } catch (err) {
       this.lastCheckedAt = new Date().toISOString();
-      this.lastError = err instanceof Error ? err.message : 'Ping failed';
+      this.lastError = scrubKeeperStatusMessage(
+        err instanceof Error ? err.message : 'Ping failed',
+        this.consumerSecretBuf,
+      );
       return { ok: false };
     }
   }
@@ -610,7 +706,10 @@ export function createSecretRedeemerFromTransport(
         secret_ref: params.secretRef,
       });
       if (!response.ok) {
-        throw new KeeperConsumerError(response.error_code, response.message);
+        throw new KeeperConsumerError(
+          response.error_code,
+          scrubKeeperStatusMessage(response.message, [secretBuf, params.secretRef]),
+        );
       }
       if (response.origin !== params.origin) {
         throw new KeeperConsumerError(

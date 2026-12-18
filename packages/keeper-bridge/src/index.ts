@@ -21,6 +21,7 @@ export {
   createSecretRedeemerFromTransport,
   resolveDefaultBrokerPipePath,
   resolveDefaultConsumerPipePath,
+  scrubKeeperStatusMessage,
   type KeeperConsumerClientOptions,
   type KeeperConsumerErrorCode,
   type PipePathResolveOptions,
