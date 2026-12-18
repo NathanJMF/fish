@@ -42,7 +42,6 @@ import {
 import {
   OWNER_PROTOCOL_MAJOR,
   OWNER_PROTOCOL_MINOR,
-  PROTOCOL_VERSION,
   isIpInCidr,
   parseCidr,
   type ActivityEvent,
@@ -86,7 +85,7 @@ export * from './owner-takeover.js';
 export * from './owner-ws-hub.js';
 export * from './discovery-announcer.js';
 
-export const FISH_RUNTIME_VERSION = '0.2.0';
+export const FISH_RUNTIME_VERSION = '0.2.1';
 export const DEFAULT_ADBLOCK_AUTO_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_ACTIVITY_HISTORY = 500;
 const MAIN_FRAME_BLOCK_CORRELATION_WINDOW_MS = 15_000;
@@ -1191,7 +1190,7 @@ export function createFishRuntime(options: CreateFishRuntimeOptions): FishRuntim
   const agentServer = createAgentPlaneServer({
     host: config.agentHost,
     port: config.agentPort,
-    version: PROTOCOL_VERSION,
+    version: fishVersion,
     tokenStore: agentTokenStore,
     backend: agentBackend,
   });

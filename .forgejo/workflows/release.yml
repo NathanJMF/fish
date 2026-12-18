@@ -78,6 +78,15 @@ jobs:
           pnpm --filter @fish/runtime exec electron-builder --win nsis zip --x64 --publish never
           if ($LASTEXITCODE -ne 0) { throw "electron-builder exited with code $LASTEXITCODE" }
 
+          $unpackedExe = "apps/runtime/release/win-unpacked/fish-runtime.exe"
+          $legacyExe = "apps/runtime/release/win-unpacked/Fish.exe"
+          if (-not (Test-Path -LiteralPath $unpackedExe -PathType Leaf)) {
+            throw "Expected Windows runtime binary missing: $unpackedExe"
+          }
+          if (Test-Path -LiteralPath $legacyExe -PathType Leaf) {
+            throw "Unexpected legacy Fish.exe found in win-unpacked; must be named fish-runtime.exe"
+          }
+
           $searchDirs = @("apps/runtime/release", "apps/runtime/dist-electron", "apps/runtime/out")
           $found = @()
           foreach ($dir in $searchDirs) {

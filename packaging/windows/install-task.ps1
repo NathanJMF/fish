@@ -9,7 +9,7 @@
 
 .EXAMPLE
   .\install-task.ps1
-  .\install-task.ps1 -ExecutablePath "$env:LOCALAPPDATA\Programs\Fish\Fish.exe" -StartNow
+  .\install-task.ps1 -ExecutablePath "$env:LOCALAPPDATA\Programs\fish-runtime\fish-runtime.exe" -StartNow
   .\install-task.ps1 -Uninstall
 #>
 
@@ -17,7 +17,7 @@
 param(
   [string]$TaskName = 'FishRuntime',
 
-  [string]$ExecutablePath = (Join-Path $env:LOCALAPPDATA 'Programs\Fish\Fish.exe'),
+  [string]$ExecutablePath = (Join-Path $env:LOCALAPPDATA 'Programs\fish-runtime\fish-runtime.exe'),
 
   [string]$Arguments = '',
 
@@ -47,6 +47,13 @@ if ($Uninstall) {
 
 if (-not $ExecutablePath) {
   throw 'ExecutablePath must not be empty.'
+}
+
+if (-not $PSBoundParameters.ContainsKey('ExecutablePath') -and -not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
+  $legacyDirExe = Join-Path $env:LOCALAPPDATA 'Programs\Fish\fish-runtime.exe'
+  if (Test-Path -LiteralPath $legacyDirExe -PathType Leaf) {
+    $ExecutablePath = $legacyDirExe
+  }
 }
 
 if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {

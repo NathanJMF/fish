@@ -341,8 +341,8 @@ describe('Keeper v0.3.2 autonomous consumer auto-pair', () => {
       const generatedSecret = crypto.randomBytes(32).toString('hex');
       const exePath =
         process.platform === 'win32'
-          ? 'C:\\Program Files\\Fish\\Fish.exe'
-          : '/opt/fish/fish';
+          ? 'C:\\Program Files\\fish-runtime\\fish-runtime.exe'
+          : '/opt/fish-runtime/fish-runtime';
       const createdAt = 1_766_000_000;
 
       brokerServer.receivedRequests.length = 0;

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { FuseV1Options, FuseVersion, flipFuses } from '@electron/fuses';
 
@@ -8,15 +9,22 @@ import { FuseV1Options, FuseVersion, flipFuses } from '@electron/fuses';
 export default async function afterPack(context) {
   const { electronPlatformName, appOutDir, packager } = context;
   const productFilename = packager.appInfo.productFilename;
-  const executableName = packager.executableName || productFilename;
+  const executableName =
+    packager.platformSpecificBuildOptions?.executableName ||
+    packager.executableName ||
+    productFilename;
 
   let binaryPath;
   if (electronPlatformName === 'darwin') {
     binaryPath = path.join(appOutDir, `${productFilename}.app`);
   } else if (electronPlatformName === 'win32') {
-    binaryPath = path.join(appOutDir, `${productFilename}.exe`);
+    binaryPath = path.join(appOutDir, `${executableName}.exe`);
   } else {
     binaryPath = path.join(appOutDir, executableName);
+  }
+
+  if (!fs.existsSync(binaryPath)) {
+    throw new Error(`flip-fuses: expected packaged runtime binary not found at ${binaryPath}`);
   }
 
   await flipFuses(binaryPath, {

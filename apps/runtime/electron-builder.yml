@@ -23,6 +23,7 @@ files:
   - "!**/*.map"
 
 win:
+  executableName: fish-runtime
   target:
     - target: nsis
       arch:
