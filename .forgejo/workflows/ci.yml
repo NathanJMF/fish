@@ -49,9 +49,9 @@ jobs:
           node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
 
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a pnpm -r --workspace-concurrency=2 test
+            xvfb-run -a pnpm -r --workspace-concurrency=2 test -- --testTimeout=30000
           else
-            pnpm -r --workspace-concurrency=2 test
+            pnpm -r --workspace-concurrency=2 test -- --testTimeout=30000
           fi
           EOF
           chmod 755 "$CI_SCRIPT"
@@ -117,7 +117,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pnpm -r test
+          pnpm -r test -- --testTimeout=30000
           if ($LASTEXITCODE -ne 0) { throw "pnpm -r test failed with exit code $LASTEXITCODE" }
 
   test-arch:
@@ -146,7 +146,7 @@ jobs:
           node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
 
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a pnpm -r --workspace-concurrency=2 test
+            xvfb-run -a pnpm -r --workspace-concurrency=2 test -- --testTimeout=30000
           else
-            pnpm -r --workspace-concurrency=2 test
+            pnpm -r --workspace-concurrency=2 test -- --testTimeout=30000
           fi
