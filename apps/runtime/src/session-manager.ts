@@ -83,6 +83,8 @@ export const MAX_TOTAL_TABS = 48;
 export const MAX_CHILD_POPUPS_PER_PARENT = 2;
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const SESSION_UPDATE_DEBOUNCE_MS = 75;
+const VIEWPORT_OVERRIDE_TIMEOUT_MS = 2_000;
+const MAX_VIEWPORT_SYNC_ATTEMPTS = 8;
 
 /**
  * Simple FIFO async mutex for per-session structural tab serialization.
@@ -483,6 +485,7 @@ export class SessionManager {
   private readonly navigationTrackers = new Map<SessionId, PendingNavigationTracker>();
   private readonly sessionVerifyOptions = new Map<SessionId, CertificateVerifyProcOptions>();
   private readonly updateDebounceTimers = new Map<SessionId, ReturnType<typeof setTimeout>>();
+  private readonly viewportGenerations = new Map<SessionId, number>();
   private readonly humanWaiters = new Map<
     SessionId,
     Array<(res: HumanWaiterResolution) => void>
@@ -649,21 +652,139 @@ export class SessionManager {
     return managed.epochSource.getEpoch();
   }
 
-  public resizeSession(sessionId: SessionId, viewport: Viewport): Viewport | null {
+  public async resizeSession(sessionId: SessionId, viewport: Viewport): Promise<Viewport | null> {
     const managed = this.sessions.get(sessionId);
-    if (!managed) {
+    if (!managed || managed.closed) {
       return null;
+    }
+    if (!Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)) {
+      return { width: managed.viewport.width, height: managed.viewport.height };
     }
     const width = Math.max(320, Math.min(3840, Math.round(viewport.width)));
     const height = Math.max(240, Math.min(2160, Math.round(viewport.height)));
+    const generation = this.nextViewportGeneration(sessionId);
     managed.viewport = { width, height };
-    for (const tab of managed.tabs) {
-      if (!tab.window.isDestroyed()) {
-        tab.window.setContentSize(width, height);
+
+    const tabsSnapshot = [...managed.tabs];
+    for (const tab of tabsSnapshot) {
+      if (!tab.closing && !tab.window.isDestroyed()) {
+        try {
+          tab.window.setContentSize(width, height);
+        } catch {
+          // Ignore transient window teardown errors during resize.
+        }
       }
     }
-    managed.updatedAt = new Date(this.now()).toISOString();
-    return { width, height };
+
+    const fallbackResults = await Promise.all(
+      tabsSnapshot.map(async (tab) => ({
+        tab,
+        fallback: await this.applyTabViewportOverride(managed, tab, { width, height }, generation),
+      })),
+    );
+
+    if (managed.closed) {
+      return null;
+    }
+
+    if (this.getViewportGeneration(sessionId) === generation) {
+      const activeEntry = fallbackResults.find((r) => r.tab.tabId === managed.activeTabId);
+      const effectiveFallback = activeEntry?.fallback ?? null;
+      if (
+        effectiveFallback &&
+        (effectiveFallback.width !== managed.viewport.width ||
+          effectiveFallback.height !== managed.viewport.height)
+      ) {
+        managed.viewport = effectiveFallback;
+      }
+      managed.updatedAt = new Date(this.now()).toISOString();
+    }
+
+    return { width: managed.viewport.width, height: managed.viewport.height };
+  }
+
+  private getViewportGeneration(sessionId: SessionId): number {
+    return this.viewportGenerations.get(sessionId) ?? 0;
+  }
+
+  private nextViewportGeneration(sessionId: SessionId): number {
+    const next = this.getViewportGeneration(sessionId) + 1;
+    this.viewportGenerations.set(sessionId, next);
+    return next;
+  }
+
+  private async applyTabViewportOverride(
+    managed: ManagedAgentSession,
+    tab: ManagedTab,
+    requested: Viewport,
+    generation: number,
+  ): Promise<Viewport | null> {
+    if (
+      managed.closed ||
+      tab.closing ||
+      tab.window.isDestroyed() ||
+      tab.window.webContents.isDestroyed()
+    ) {
+      return null;
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const overridePromise = tab.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: requested.width,
+        height: requested.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      // Prevent late unhandledRejection if timeoutPromise wins the race first.
+      void overridePromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new Error('Emulation.setDeviceMetricsOverride timed out'));
+        }, VIEWPORT_OVERRIDE_TIMEOUT_MS);
+        timeoutHandle.unref?.();
+      });
+      await Promise.race([overridePromise, timeoutPromise]);
+      return null;
+    } catch {
+      if (
+        managed.closed ||
+        tab.closing ||
+        tab.window.isDestroyed() ||
+        this.getViewportGeneration(managed.sessionId) !== generation
+      ) {
+        return null;
+      }
+      let contentSize: [number, number] | undefined;
+      try {
+        contentSize =
+          typeof tab.window.getContentSize === 'function' ? tab.window.getContentSize() : undefined;
+      } catch {
+        return null;
+      }
+      if (Array.isArray(contentSize) && contentSize.length >= 2) {
+        const rawW = contentSize[0];
+        const rawH = contentSize[1];
+        if (
+          typeof rawW === 'number' &&
+          Number.isFinite(rawW) &&
+          rawW > 0 &&
+          typeof rawH === 'number' &&
+          Number.isFinite(rawH) &&
+          rawH > 0
+        ) {
+          return {
+            width: Math.round(rawW),
+            height: Math.round(rawH),
+          };
+        }
+      }
+      return null;
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
   }
 
   public notifySessionUpdated(sessionId: SessionId): void {
@@ -1033,7 +1154,9 @@ export class SessionManager {
 
     let initialTab: ManagedTab;
     try {
-      initialTab = await this.createAndBootstrapTab(managed, initialUrl);
+      initialTab = await this.createAndBootstrapTab(managed, initialUrl, {
+        syncSessionViewportOnFallback: true,
+      });
     } catch (err) {
       await this.closeSession(sessionId).catch(() => undefined);
       throw err;
@@ -1150,7 +1273,9 @@ export class SessionManager {
           throw new OwnerPlaneError('session_closed', `Session '${sessionId}' is already closed`);
         }
 
-        const created = await this.createAndBootstrapTab(managed, targetUrl);
+        const created = await this.createAndBootstrapTab(managed, targetUrl, {
+          syncSessionViewportOnFallback: activate,
+        });
         managed.tabs.push(created);
         managed.tabByWebContentsId.set(created.webContentsId, created);
         this.webContentsToSessionId.set(created.webContentsId, sessionId);
@@ -1314,7 +1439,9 @@ export class SessionManager {
 
       if (managed.tabs.length === 1) {
         // Last tab replacement: exempt from MAX_TABS_PER_SESSION / MAX_TOTAL_TABS caps!
-        const replacement = await this.createAndBootstrapTab(managed, 'about:blank');
+        const replacement = await this.createAndBootstrapTab(managed, 'about:blank', {
+          syncSessionViewportOnFallback: true,
+        });
         managed.tabs.push(replacement);
         managed.tabByWebContentsId.set(replacement.webContentsId, replacement);
         this.webContentsToSessionId.set(replacement.webContentsId, sessionId);
@@ -1728,6 +1855,7 @@ export class SessionManager {
 
     managed.closed = true;
     this.cancelDebouncedSessionUpdate(sessionId);
+    this.viewportGenerations.delete(sessionId);
     this.sessions.delete(sessionId);
 
     // Detach session-level listeners & TLS pin store.
@@ -1882,6 +2010,7 @@ export class SessionManager {
   private async createAndBootstrapTab(
     managed: ManagedAgentSession,
     initialUrl: string,
+    options?: { syncSessionViewportOnFallback?: boolean },
   ): Promise<ManagedTab> {
     const tabId = TabIdSchema.parse(`tab_${crypto.randomBytes(6).toString('hex')}`);
 
@@ -1899,11 +2028,17 @@ export class SessionManager {
       devTools: false,
     };
 
+    const initialViewportGen = this.getViewportGeneration(managed.sessionId);
+    const initialViewport = { ...managed.viewport };
+
     const win = this.createHeadlessWindow({
       show: false,
-      width: managed.viewport.width,
-      height: managed.viewport.height,
+      width: initialViewport.width,
+      height: initialViewport.height,
       useContentSize: true,
+      frame: false,
+      thickFrame: false,
+      enableLargerThanScreen: true,
       webPreferences,
     });
     const wc = win.webContents;
@@ -1997,6 +2132,43 @@ export class SessionManager {
         }),
         cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }),
       ]);
+      const syncSessionViewportOnFallback = options?.syncSessionViewportOnFallback ?? true;
+      let appliedViewportGen = initialViewportGen;
+      for (let attempt = 0; attempt < MAX_VIEWPORT_SYNC_ATTEMPTS; attempt += 1) {
+        if (wc.isDestroyed() || managed.closed || tab.closing) {
+          break;
+        }
+        const currentViewportGen = this.getViewportGeneration(managed.sessionId);
+        const targetViewport = { ...managed.viewport };
+        if (currentViewportGen !== appliedViewportGen && !win.isDestroyed()) {
+          try {
+            win.setContentSize(targetViewport.width, targetViewport.height);
+          } catch {
+            // Ignore transient window teardown errors during bootstrap.
+          }
+        }
+        appliedViewportGen = currentViewportGen;
+        const fallbackViewport = await this.applyTabViewportOverride(
+          managed,
+          tab,
+          targetViewport,
+          currentViewportGen,
+        );
+        if (this.getViewportGeneration(managed.sessionId) !== currentViewportGen) {
+          continue;
+        }
+        if (
+          fallbackViewport &&
+          (syncSessionViewportOnFallback || managed.tabs.length === 0) &&
+          !managed.closed &&
+          !tab.closing &&
+          (fallbackViewport.width !== managed.viewport.width ||
+            fallbackViewport.height !== managed.viewport.height)
+        ) {
+          managed.viewport = fallbackViewport;
+        }
+        break;
+      }
     }
 
     this.refreshTabMetadata(managed, tab);

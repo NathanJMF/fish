@@ -383,7 +383,61 @@ export interface HeadlessWindowOptions {
   width: number;
   height: number;
   useContentSize: true;
+  frame: false;
+  thickFrame: false;
+  enableLargerThanScreen: true;
   webPreferences: HeadlessAgentWebPreferences;
+}
+
+export interface CandidateBWindowConstructorOptions {
+  show: false;
+  width: number;
+  height: number;
+  useContentSize: true;
+  frame: false;
+  thickFrame: false;
+  enableLargerThanScreen: true;
+  webPreferences: {
+    offscreen: true;
+    sandbox: true;
+    contextIsolation: true;
+    nodeIntegration: false;
+    webSecurity: true;
+    allowRunningInsecureContent: false;
+    devTools: false;
+    backgroundThrottling: false;
+    session: SessionLike;
+  };
+}
+
+/**
+ * Builds the exact Electron Candidate B offscreen `BrowserWindow` constructor options.
+ * Sets `frame: false`, `thickFrame: false`, and `enableLargerThanScreen: true` so Win32
+ * never applies window chrome or taskbar `WorkingArea` clamping to offscreen headless windows.
+ */
+export function buildCandidateBWindowOptions(
+  options: HeadlessWindowOptions,
+): CandidateBWindowConstructorOptions {
+  return {
+    show: false,
+    width: options.width,
+    height: options.height,
+    useContentSize: true,
+    frame: false,
+    thickFrame: false,
+    enableLargerThanScreen: true,
+    webPreferences: {
+      offscreen: true,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      devTools: false,
+      backgroundThrottling: false,
+      session: options.webPreferences.session,
+    },
+  };
 }
 
 export interface HeadlessBrowserWindowLike {

@@ -101,7 +101,7 @@ export * from './owner-takeover.js';
 export * from './owner-ws-hub.js';
 export * from './discovery-announcer.js';
 
-export const FISH_RUNTIME_VERSION = '0.3.2';
+export const FISH_RUNTIME_VERSION = '0.3.3';
 export const DEFAULT_ADBLOCK_AUTO_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_KEEPER_AUTO_PAIR_TIMEOUT_MS = 2_000;
 export const DEFAULT_KEEPER_AUTO_PAIR_BACKOFF_MS: readonly number[] = [

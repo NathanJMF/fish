@@ -458,7 +458,7 @@ export class OwnerTakeoverManager {
             : null;
 
         if (params.keepViewport !== true && preViewport) {
-          this.sessionManager.resizeSession(params.sessionId, preViewport);
+          await this.sessionManager.resizeSession(params.sessionId, preViewport);
         }
 
         if (managed.redactor.isSessionTainted() && this.onClearClipboardIfTainted) {
@@ -836,7 +836,7 @@ export class OwnerTakeoverManager {
           break;
         }
         case 'viewport': {
-          this.sessionManager.resizeSession(params.sessionId, {
+          await this.sessionManager.resizeSession(params.sessionId, {
             width: event.width,
             height: event.height,
           });
@@ -994,7 +994,7 @@ export class OwnerTakeoverManager {
       const managed = this.sessionManager.getSession(sessionId);
       if (managed) {
         if (preViewport) {
-          this.sessionManager.resizeSession(sessionId, preViewport);
+          await this.sessionManager.resizeSession(sessionId, preViewport);
         }
 
         if (managed.redactor.isSessionTainted() && this.onClearClipboardIfTainted) {

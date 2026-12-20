@@ -479,7 +479,7 @@ export class ScreencastManager {
    * tab switch, or explicit refresh). Skipped if `keeperFillActive` or disposed.
    *
    * When the session is idle (`effectiveTier === 'none'`), temporarily pulses Candidate B
-   * OSR (`setFrameRate(30)` + `startPainting()`) around `Page.captureScreenshot` with `clip`
+   * OSR (`setFrameRate(30)` + `startPainting()`) around `Page.captureScreenshot`
    * and restores `stopPainting()` + `setFrameRate(1)` in `finally` only if the target tab
    * and `streamGeneration` have not changed.
    */
@@ -505,13 +505,7 @@ export class ScreencastManager {
       const result = await targetCdp.send<{ data?: string }>('Page.captureScreenshot', {
         format: 'jpeg',
         quality: IMMEDIATE_CAPTURE_QUALITY,
-        clip: {
-          x: 0,
-          y: 0,
-          width,
-          height,
-          scale: 1,
-        },
+        fromSurface: true,
       });
       if (!result || typeof result.data !== 'string' || result.data.length === 0) {
         return null;

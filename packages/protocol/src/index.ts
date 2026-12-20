@@ -1,4 +1,4 @@
-export const PROTOCOL_VERSION = '0.3.2';
+export const PROTOCOL_VERSION = '0.3.3';
 
 export * from './session.js';
 export * from './adblock.js';

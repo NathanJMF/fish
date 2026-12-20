@@ -1791,7 +1791,7 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
       expect(wc.isPainting()).toBe(false);
       expect(wc.getFrameRate()).toBe(1);
 
-      // Idle captureImmediateFrame pulses setFrameRate(30) + startPainting(), passes clip, and restores stopPainting() + setFrameRate(1)
+      // Idle captureImmediateFrame pulses setFrameRate(30) + startPainting(), captures live surface without clip, and restores stopPainting() + setFrameRate(1)
       const immediateBytes = await manager.captureImmediateFrame('sess_osr');
       expect(immediateBytes).not.toBeNull();
       expect(commands.at(-1)).toEqual({
@@ -1799,7 +1799,7 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
         params: {
           format: 'jpeg',
           quality: 65,
-          clip: { x: 0, y: 0, width: 1280, height: 800, scale: 1 },
+          fromSurface: true,
         },
       });
       expect(wc.frameRateHistory).toContain(30);

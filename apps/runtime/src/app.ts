@@ -6,6 +6,7 @@ import {
 } from 'electron';
 import {
   assertSafeProcessArgv,
+  buildCandidateBWindowOptions,
   createFishRuntime,
   loadFishConfig,
   type FishRuntimeController,
@@ -64,20 +65,11 @@ const electronSessionFactory: SessionFactory = {
 const createCandidateBHeadlessWindow: HeadlessWindowFactory = (
   options: HeadlessWindowOptions,
 ): HeadlessBrowserWindowLike => {
+  const windowOptions = buildCandidateBWindowOptions(options);
   const win = new BrowserWindow({
-    show: false,
-    width: options.width,
-    height: options.height,
-    useContentSize: true,
+    ...windowOptions,
     webPreferences: {
-      offscreen: true,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      allowRunningInsecureContent: false,
-      devTools: false,
-      backgroundThrottling: false,
+      ...windowOptions.webPreferences,
       session: options.webPreferences.session as unknown as Electron.Session,
     },
   });
