@@ -49,9 +49,9 @@ jobs:
           node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
 
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a pnpm -r test
+            xvfb-run -a pnpm -r --workspace-concurrency=2 test
           else
-            pnpm -r test
+            pnpm -r --workspace-concurrency=2 test
           fi
           EOF
           chmod 755 "$CI_SCRIPT"
@@ -146,7 +146,7 @@ jobs:
           node -e "const fs = require('node:fs'); const parsed = JSON.parse(fs.readFileSync('packages/protocol/contract-vectors/v1.json', 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
 
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a pnpm -r test
+            xvfb-run -a pnpm -r --workspace-concurrency=2 test
           else
-            pnpm -r test
+            pnpm -r --workspace-concurrency=2 test
           fi
