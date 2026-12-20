@@ -90,6 +90,8 @@ interface ConnectedOwnerClient {
   clientVersion: string | null;
   helloTimer: ReturnType<typeof setTimeout> | null;
   readonly subscriptions: Map<SessionId, StreamTier>;
+  readonly subscriptionGen: Map<SessionId, number>;
+  readonly lastSentFrameId: Map<SessionId, number>;
   readonly unackedSeqs: Map<SessionId, Set<number>>;
   nextSeq: number;
   saturatedSinceMs: number | null;
@@ -208,6 +210,8 @@ export class OwnerWsHub {
       clientVersion: null,
       helloTimer: null,
       subscriptions: new Map(),
+      subscriptionGen: new Map(),
+      lastSentFrameId: new Map(),
       unackedSeqs: new Map(),
       nextSeq: 1,
       saturatedSinceMs: null,
@@ -264,6 +268,7 @@ export class OwnerWsHub {
         sessionId: payload.sessionId,
         preEncodedSessionId,
         tier,
+        frameId: payload.frameId,
         frame: payload.frame,
         timestampMs: payload.timestamp,
         viewportWidth: payload.viewportWidth,
@@ -293,6 +298,8 @@ export class OwnerWsHub {
     this.clearAgentPointer(sessionId);
     for (const client of this.clients) {
       client.subscriptions.delete(sessionId);
+      client.subscriptionGen.delete(sessionId);
+      client.lastSentFrameId.delete(sessionId);
       client.unackedSeqs.delete(sessionId);
     }
     this.broadcastJson({
@@ -660,7 +667,7 @@ export class OwnerWsHub {
 
       case 'stream.subscribe': {
         const affectedSessions = new Set<SessionId>();
-        const newlyVisibleSessions: Array<{ sessionId: SessionId; tier: Exclude<StreamTier, 'none'> }> = [];
+        const newlyVisibleSessions: Array<{ sessionId: SessionId; subGen: number }> = [];
         const newlySubscribedPointerSessions: SessionId[] = [];
         const cachedPointersBeforeAwait = new Map<SessionId, AgentPointerPayload>();
 
@@ -668,16 +675,19 @@ export class OwnerWsHub {
           const prevTier = client.subscriptions.get(sessionId) ?? 'none';
           if (nextTier === 'none') {
             client.subscriptions.delete(sessionId);
+            client.lastSentFrameId.delete(sessionId);
           } else {
             client.subscriptions.set(sessionId, nextTier);
           }
 
           if (prevTier !== nextTier) {
+            const subGen = (client.subscriptionGen.get(sessionId) ?? 0) + 1;
+            client.subscriptionGen.set(sessionId, subGen);
             // Clear cumulative-ACK credits on tier change so new tier paints immediately.
             client.unackedSeqs.delete(sessionId);
             affectedSessions.add(sessionId);
             if (nextTier !== 'none') {
-              newlyVisibleSessions.push({ sessionId, tier: nextTier });
+              newlyVisibleSessions.push({ sessionId, subGen });
               if (prevTier === 'none') {
                 newlySubscribedPointerSessions.push(sessionId);
                 const cachedPointer = this.lastAgentPointers.get(sessionId);
@@ -695,11 +705,23 @@ export class OwnerWsHub {
           await this.screencastManager.setSessionTier(sessionId, maxTier);
         }
 
-        // Immediately paint newly visible static tiles from RAM-only lastCleanFrame cache.
-        for (const { sessionId, tier } of newlyVisibleSessions) {
+        // Immediately paint newly visible static tiles from RAM-only lastCleanFrame cache
+        // using per-client subscription generation and lastSentFrameId so concurrent
+        // unsubscribes never leak frames and fast/saturated captures never double-send or drop.
+        for (const { sessionId, subGen } of newlyVisibleSessions) {
+          if (!client.authenticated || client.ws.readyState !== WebSocket.OPEN) {
+            break;
+          }
+          if (client.subscriptionGen.get(sessionId) !== subGen) {
+            continue;
+          }
+          const currentTier = client.subscriptions.get(sessionId);
+          if (!currentTier || currentTier === 'none') {
+            continue;
+          }
           const cached = this.screencastManager.getLastCleanFrame(sessionId);
-          if (cached) {
-            this.sendCachedFrameToClient(client, sessionId, tier, cached);
+          if (cached && client.lastSentFrameId.get(sessionId) !== cached.frameId) {
+            this.sendCachedFrameToClient(client, sessionId, currentTier, cached);
           }
         }
 
@@ -926,6 +948,8 @@ export class OwnerWsHub {
 
     const affectedSessions = Array.from(client.subscriptions.keys());
     client.subscriptions.clear();
+    client.subscriptionGen.clear();
+    client.lastSentFrameId.clear();
     client.unackedSeqs.clear();
     this.clients.delete(client);
 
@@ -973,6 +997,7 @@ export class OwnerWsHub {
       sessionId,
       preEncodedSessionId: this.getPreEncodedSessionId(sessionId),
       tier,
+      frameId: cached.frameId,
       frame: cached.frame,
       timestampMs: cached.timestamp,
       viewportWidth: cached.viewportWidth,
@@ -987,6 +1012,7 @@ export class OwnerWsHub {
       sessionId: SessionId;
       preEncodedSessionId: Uint8Array;
       tier: Exclude<StreamTier, 'none'>;
+      frameId?: number;
       frame: Uint8Array;
       timestampMs: number;
       viewportWidth: number;
@@ -1050,6 +1076,9 @@ export class OwnerWsHub {
         payload: params.frame,
       });
       client.ws.send(encoded, { binary: true });
+      if (params.frameId !== undefined) {
+        client.lastSentFrameId.set(params.sessionId, params.frameId);
+      }
     } catch {
       if (!params.immediateCapture) {
         unacked.delete(seq);

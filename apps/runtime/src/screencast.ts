@@ -70,6 +70,8 @@ export interface ScreencastFrameMetadata {
 
 export interface ScreencastFramePayload {
   sessionId: SessionId;
+  /** Monotonic per-manager frame identifier for per-client deduplication. */
+  frameId?: number;
   /** Binary JPEG bytes (never base64 over WS). */
   frame: Uint8Array;
   mimeType: 'image/jpeg';
@@ -82,6 +84,7 @@ export interface ScreencastFramePayload {
 }
 
 export interface CachedCleanFrame {
+  readonly frameId: number;
   readonly frame: Uint8Array;
   readonly timestamp: number;
   readonly viewportWidth: number;
@@ -197,6 +200,7 @@ export class ScreencastManager {
   private readonly onFrame?: (payload: ScreencastFramePayload) => void;
   private readonly onPrivacyMaskChange?: (signal: PrivacyMaskSignal) => void;
   private readonly now: () => number;
+  private nextFrameId = 0;
 
   constructor(options: ScreencastManagerOptions = {}) {
     this.onFrame = options.onFrame;
@@ -489,9 +493,7 @@ export class ScreencastManager {
     const targetCdp = entry.cdp;
     const targetWc = entry.webContents;
 
-    const viewport = entry.getViewport?.() ?? { width: 1280, height: 800 };
-    const width = Math.max(1, Math.round(viewport.width));
-    const height = Math.max(1, Math.round(viewport.height));
+    const { width, height } = this.resolveViewportDimensions(entry);
     const wasIdle = entry.effectiveTier === 'none' && !entry.running;
 
     if (wasIdle && targetWc && !targetWc.isDestroyed()) {
@@ -519,10 +521,12 @@ export class ScreencastManager {
       }
 
       const frame = decodeBase64Unpooled(result.data);
+      const frameId = ++this.nextFrameId;
       const ts = this.now();
-      this.storeCachedFrame(entry, frame, width, height, ts, entry.effectiveTier);
+      this.storeCachedFrame(entry, frameId, frame, width, height, ts, entry.effectiveTier);
       this.onFrame?.({
         sessionId,
+        frameId,
         frame,
         mimeType: 'image/jpeg',
         timestamp: ts,
@@ -575,6 +579,7 @@ export class ScreencastManager {
 
   private storeCachedFrame(
     entry: ManagedScreencast,
+    frameId: number,
     frame: Uint8Array,
     viewportWidth: number,
     viewportHeight: number,
@@ -587,6 +592,7 @@ export class ScreencastManager {
     const copy = new Uint8Array(frame.byteLength);
     copy.set(frame);
     entry.lastCleanFrame = {
+      frameId,
       frame: copy,
       viewportWidth,
       viewportHeight,
@@ -634,6 +640,7 @@ export class ScreencastManager {
       return;
     }
 
+    const prevTier = entry.activeTier;
     const preset = SCREENCAST_TIER_PRESETS[desiredTier as Exclude<StreamTier, 'none'>];
 
     // If switching between active tiers, stop cleanly first so Chromium applies new resolution/quality.
@@ -656,6 +663,7 @@ export class ScreencastManager {
     if (wc && !wc.isDestroyed()) {
       wc.setFrameRate?.(preset.fps);
       wc.startPainting?.();
+      wc.invalidate?.();
     }
 
     entry.running = true;
@@ -685,7 +693,62 @@ export class ScreencastManager {
       this.clearPendingAck(entry);
       await entry.cdp.send('Page.stopScreencast').catch(() => undefined);
       this.applyIdleOsrState(entry);
+      return;
     }
+
+    // On tier upgrade (or when no cached frame exists at the desired tier or higher),
+    // immediately push a crisp frame so static/idle pages don't stall or stay blurry.
+    const isTierUpgrade = tierRank(desiredTier) > tierRank(prevTier);
+    const needsHigherResCachedFrame =
+      entry.lastCleanFrame === null || tierRank(entry.lastCleanFrame.tier) < tierRank(desiredTier);
+    if (generation === entry.streamGeneration && (isTierUpgrade || needsHigherResCachedFrame)) {
+      void this.captureImmediateFrame(entry.sessionId).catch(() => undefined);
+    }
+  }
+
+  private resolveViewportDimensions(
+    entry: ManagedScreencast,
+    metadata?: ScreencastFrameMetadata,
+  ): { width: number; height: number } {
+    const authoritativeVp = entry.getViewport?.();
+    const hasValidAuthWidth =
+      typeof authoritativeVp?.width === 'number' &&
+      Number.isFinite(authoritativeVp.width) &&
+      authoritativeVp.width > 0;
+    const hasValidAuthHeight =
+      typeof authoritativeVp?.height === 'number' &&
+      Number.isFinite(authoritativeVp.height) &&
+      authoritativeVp.height > 0;
+    const hasValidMetaWidth =
+      typeof metadata?.deviceWidth === 'number' &&
+      Number.isFinite(metadata.deviceWidth) &&
+      metadata.deviceWidth > 0;
+    const hasValidMetaHeight =
+      typeof metadata?.deviceHeight === 'number' &&
+      Number.isFinite(metadata.deviceHeight) &&
+      metadata.deviceHeight > 0;
+
+    const width = Math.max(
+      1,
+      Math.round(
+        hasValidAuthWidth
+          ? authoritativeVp.width
+          : hasValidMetaWidth
+            ? metadata.deviceWidth!
+            : 1280,
+      ),
+    );
+    const height = Math.max(
+      1,
+      Math.round(
+        hasValidAuthHeight
+          ? authoritativeVp.height
+          : hasValidMetaHeight
+            ? metadata.deviceHeight!
+            : 800,
+      ),
+    );
+    return { width, height };
   }
 
   private clearPendingAck(entry: ManagedScreencast): void {
@@ -697,12 +760,17 @@ export class ScreencastManager {
   }
 
   private scheduleAck(entry: ManagedScreencast, frameSessionId: number): void {
+    // Always advance pendingAckFrameId to the latest frame without resetting an
+    // already-armed timer so steady frame bursts cannot starve CDP ACKs.
+    entry.pendingAckFrameId = frameSessionId;
+    if (entry.pendingAckTimer !== null) {
+      return;
+    }
+
     const activeTier = entry.activeTier;
     const ackDelayMs =
       activeTier !== 'none' ? SCREENCAST_TIER_PRESETS[activeTier].ackDelayMs : 500;
 
-    this.clearPendingAck(entry);
-    entry.pendingAckFrameId = frameSessionId;
     entry.pendingAckTimer = setTimeout(() => {
       entry.pendingAckTimer = null;
       const ackId = entry.pendingAckFrameId;
@@ -753,29 +821,18 @@ export class ScreencastManager {
         ? (params.metadata as ScreencastFrameMetadata)
         : undefined;
 
-    const fallbackVp = entry.getViewport?.() ?? { width: 1280, height: 800 };
-    const viewportWidth = Math.max(
-      1,
-      Math.round(
-        typeof metadata?.deviceWidth === 'number' && metadata.deviceWidth > 0
-          ? metadata.deviceWidth
-          : fallbackVp.width,
-      ),
-    );
-    const viewportHeight = Math.max(
-      1,
-      Math.round(
-        typeof metadata?.deviceHeight === 'number' && metadata.deviceHeight > 0
-          ? metadata.deviceHeight
-          : fallbackVp.height,
-      ),
+    const { width: viewportWidth, height: viewportHeight } = this.resolveViewportDimensions(
+      entry,
+      metadata,
     );
 
+    const frameId = ++this.nextFrameId;
     const ts = this.now();
-    this.storeCachedFrame(entry, frame, viewportWidth, viewportHeight, ts, entry.activeTier);
+    this.storeCachedFrame(entry, frameId, frame, viewportWidth, viewportHeight, ts, entry.activeTier);
 
     this.onFrame?.({
       sessionId: entry.sessionId,
+      frameId,
       frame,
       mimeType: 'image/jpeg',
       timestamp: ts,

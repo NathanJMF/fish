@@ -92,8 +92,10 @@ interface SessionTakeoverRecord {
   graceTimer: ReturnType<typeof setTimeout> | null;
   preTakeoverViewport: Viewport | null;
   dispatcher: RemoteInputDispatcher | null;
-  // Separate continuous (drop-oldest 120 Hz) vs discrete (guaranteed-order FIFO) input buckets
-  pendingContinuous: RemoteMouseEvent | null;
+  // Separate continuous (120 Hz: keep-latest mouseMoved + delta-accumulating mouseWheel)
+  // vs discrete (guaranteed-order FIFO) input buckets
+  pendingMouseMove: RemoteMouseEvent | null;
+  pendingMouseWheel: RemoteMouseEvent | null;
   continuousTimer: ReturnType<typeof setTimeout> | null;
   lastContinuousDispatchedMs: number;
   discreteQueue: DiscreteQueueEntry[];
@@ -113,8 +115,8 @@ interface SessionTakeoverRecord {
  *   rotates `leaseId` and cancels grace timer; expiry executes full teardown (`releaseAllHeld`, viewport restore,
  *   clipboard clear, `bumpAriaEpoch`, atomic `lock.releaseHumanTakeover({ pause: true })`) and parks the session
  *   fail-closed in `paused` (`pauseReason: 'takeover_disconnect_grace_expired'`) keeping `browser_ask_human` waiters parked.
- * - Separates continuous (`mouseMoved`/`mouseWheel`, drop-oldest 120 Hz) from discrete (`mousePressed`/`mouseReleased`/
- *   `keyDown`/`keyUp`/`insertText`/`navigate`/`viewport`/`selectChoose`, guaranteed FIFO order) input buckets.
+ * - Separates continuous (`mouseMoved` keep-latest + `mouseWheel` delta-accumulating, 120 Hz) from discrete
+ *   (`mousePressed`/`mouseReleased`/`keyDown`/`keyUp`/`insertText`/`navigate`/`viewport`/`selectChoose`, guaranteed FIFO order) input buckets.
  */
 export class OwnerTakeoverManager {
   private readonly sessionManager: SessionManager;
@@ -210,7 +212,9 @@ export class OwnerTakeoverManager {
       rec.holderClientName = params.clientName;
       rec.leaseId = nextLeaseId;
       this.armLeaseTimer(rec);
+      this.focusActiveWebContents(managed);
       this.broadcastState(rec);
+      void this.screencastManager?.captureImmediateFrame(params.sessionId).catch(() => undefined);
 
       return {
         sessionId: params.sessionId,
@@ -284,6 +288,7 @@ export class OwnerTakeoverManager {
         managed.needsHumanReason = null;
         managed.needsHumanMessage = null;
         managed.updatedAt = new Date(this.now()).toISOString();
+        this.focusActiveWebContents(managed);
 
         if (prevLeaseId) {
           this.onTakeoverRevoked?.(prevClientId, {
@@ -300,6 +305,7 @@ export class OwnerTakeoverManager {
           'human_takeover',
           `Owner ${params.clientName} force-transferred takeover of ${params.sessionId}`,
         );
+        void this.screencastManager?.captureImmediateFrame(params.sessionId).catch(() => undefined);
 
         return {
           sessionId: params.sessionId,
@@ -363,6 +369,7 @@ export class OwnerTakeoverManager {
     managed.needsHumanReason = null;
     managed.needsHumanMessage = null;
     managed.updatedAt = new Date(this.now()).toISOString();
+    this.focusActiveWebContents(managed);
 
     this.broadcastState(rec);
     this.sessionManager.notifySessionUpdated(params.sessionId);
@@ -371,6 +378,7 @@ export class OwnerTakeoverManager {
       'human_takeover',
       `Owner ${params.clientName} took control of ${params.sessionId}`,
     );
+    void this.screencastManager?.captureImmediateFrame(params.sessionId).catch(() => undefined);
 
     return {
       sessionId: params.sessionId,
@@ -582,7 +590,8 @@ export class OwnerTakeoverManager {
       clearTimeout(rec.continuousTimer);
       rec.continuousTimer = null;
     }
-    rec.pendingContinuous = null;
+    rec.pendingMouseMove = null;
+    rec.pendingMouseWheel = null;
 
     const prevDispatcher = rec.dispatcher;
     if (prevDispatcher) {
@@ -596,6 +605,12 @@ export class OwnerTakeoverManager {
       cdp: newCdp,
       redactor: newTabRedactor,
     });
+    if (rec.status === 'active') {
+      const currentManaged = this.sessionManager.getSession(sessionId);
+      if (currentManaged) {
+        this.focusActiveWebContents(currentManaged);
+      }
+    }
   }
 
   /**
@@ -701,8 +716,9 @@ export class OwnerTakeoverManager {
   }
 
   /**
-   * Routes a validated remote input event into either the continuous drop-oldest 120 Hz
-   * bucket (`mouseMoved`/`mouseWheel`) or the discrete guaranteed-order FIFO bucket.
+   * Routes a validated remote input event into either the separate continuous 120 Hz
+   * buckets (`mouseMoved` keep-latest, `mouseWheel` delta-accumulating) or the discrete
+   * guaranteed-order FIFO bucket.
    */
   public handleInput(params: {
     sessionId: SessionId;
@@ -739,13 +755,42 @@ export class OwnerTakeoverManager {
 
     const event = params.event;
 
-    // Continuous bucket: mouseMoved / mouseWheel (drop-oldest, 120 Hz paced)
-    if (
-      event.kind === 'mouse' &&
-      (event.action === 'mouseMoved' || event.action === 'mouseWheel')
-    ) {
-      rec.pendingContinuous = event;
-      this.scheduleContinuousFlush(rec, managed);
+    // Continuous buckets (120 Hz paced): keep mouseMoved and mouseWheel separate
+    // so pointer jitter never overwrites pending scroll wheel deltas.
+    if (event.kind === 'mouse' && event.action === 'mouseMoved') {
+      rec.pendingMouseMove = event;
+      this.scheduleContinuousFlush(rec);
+      return;
+    }
+    if (event.kind === 'mouse' && event.action === 'mouseWheel') {
+      const nextDx =
+        typeof event.deltaX === 'number' && Number.isFinite(event.deltaX) ? event.deltaX : 0;
+      const nextDy =
+        typeof event.deltaY === 'number' && Number.isFinite(event.deltaY) ? event.deltaY : 0;
+      if (rec.pendingMouseWheel) {
+        const prevDx =
+          typeof rec.pendingMouseWheel.deltaX === 'number' &&
+          Number.isFinite(rec.pendingMouseWheel.deltaX)
+            ? rec.pendingMouseWheel.deltaX
+            : 0;
+        const prevDy =
+          typeof rec.pendingMouseWheel.deltaY === 'number' &&
+          Number.isFinite(rec.pendingMouseWheel.deltaY)
+            ? rec.pendingMouseWheel.deltaY
+            : 0;
+        rec.pendingMouseWheel = {
+          ...event,
+          deltaX: prevDx + nextDx,
+          deltaY: prevDy + nextDy,
+        };
+      } else {
+        rec.pendingMouseWheel = {
+          ...event,
+          deltaX: nextDx,
+          deltaY: nextDy,
+        };
+      }
+      this.scheduleContinuousFlush(rec);
       return;
     }
 
@@ -844,26 +889,42 @@ export class OwnerTakeoverManager {
     this.records.clear();
   }
 
-  private scheduleContinuousFlush(
-    rec: SessionTakeoverRecord,
-    managed: ManagedAgentSession,
-  ): void {
+  private focusActiveWebContents(managed: ManagedAgentSession): void {
+    if (managed.window.isDestroyed()) {
+      return;
+    }
+    const wc = managed.window.webContents;
+    if (!wc.isDestroyed()) {
+      wc.focus();
+    }
+  }
+
+  private scheduleContinuousFlush(rec: SessionTakeoverRecord): void {
     if (rec.continuousTimer !== null) {
       return;
     }
     const elapsed = this.now() - rec.lastContinuousDispatchedMs;
-    const delay = Math.max(0, this.continuousInputIntervalMs - elapsed);
+    const delay = elapsed < 0 ? 0 : Math.max(0, this.continuousInputIntervalMs - elapsed);
 
     const flush = (): void => {
       rec.continuousTimer = null;
-      const next = rec.pendingContinuous;
-      rec.pendingContinuous = null;
+      const nextMove = rec.pendingMouseMove;
+      const nextWheel = rec.pendingMouseWheel;
+      rec.pendingMouseMove = null;
+      rec.pendingMouseWheel = null;
       const dispatcher = rec.dispatcher;
-      if (!next || rec.status !== 'active' || !dispatcher) {
+      const currentManaged = this.sessionManager.getSession(rec.sessionId);
+      if ((!nextMove && !nextWheel) || rec.status !== 'active' || !dispatcher || !currentManaged) {
         return;
       }
       rec.lastContinuousDispatchedMs = this.now();
-      void dispatcher.dispatchMouse(next, managed.viewport).catch(() => undefined);
+      const viewport = currentManaged.viewport;
+      if (nextMove) {
+        void dispatcher.dispatchMouse(nextMove, viewport).catch(() => undefined);
+      }
+      if (nextWheel) {
+        void dispatcher.dispatchMouse(nextWheel, viewport).catch(() => undefined);
+      }
     };
 
     if (delay === 0) {
@@ -1019,7 +1080,8 @@ export class OwnerTakeoverManager {
   }
 
   private clearInputBuckets(rec: SessionTakeoverRecord): void {
-    rec.pendingContinuous = null;
+    rec.pendingMouseMove = null;
+    rec.pendingMouseWheel = null;
     if (rec.continuousTimer !== null) {
       clearTimeout(rec.continuousTimer);
       rec.continuousTimer = null;
@@ -1054,7 +1116,8 @@ export class OwnerTakeoverManager {
         graceTimer: null,
         preTakeoverViewport: null,
         dispatcher: null,
-        pendingContinuous: null,
+        pendingMouseMove: null,
+        pendingMouseWheel: null,
         continuousTimer: null,
         lastContinuousDispatchedMs: 0,
         discreteQueue: [],

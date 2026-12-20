@@ -1,6 +1,6 @@
 {
   "$comment": "Canonical @fish/protocol v1 contract vectors shared by Fish and Fishtank CI.",
-  "protocolVersion": "0.3.1",
+  "protocolVersion": "0.3.2",
   "ownerProtocolMajor": 1,
   "ownerProtocolMinor": 2,
   "binaryFrames": {

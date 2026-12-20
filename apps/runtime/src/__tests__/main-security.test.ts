@@ -1806,14 +1806,15 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
       expect(wc.isPainting()).toBe(false);
       expect(wc.getFrameRate()).toBe(1);
 
-      // Switch to thumb tier (2 fps, Q50, 480x360, ackDelay 500ms)
+      // Switch to thumb tier (2 fps, Q50, 480x360, ackDelay 500ms) -> starts screencast & captures immediate frame
       await manager.setSessionTier('sess_osr', 'thumb');
       expect(wc.isPainting()).toBe(true);
       expect(wc.getFrameRate()).toBe(2);
-      expect(commands.at(-1)).toEqual({
+      expect(commands).toContainEqual({
         method: 'Page.startScreencast',
         params: { format: 'jpeg', quality: 50, maxWidth: 480, maxHeight: 360, everyNthFrame: 1 },
       });
+      expect(commands.at(-1)?.method).toBe('Page.captureScreenshot');
 
       // Emit duplicate frames -> second identical base64 is deduplicated pre-decode, ACK still paces at 500ms
       const jpegBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33]);
@@ -1844,10 +1845,11 @@ describe('Fish Runtime Security — LAN TLS, PNA, Dual-Port SSRF, Unified Adbloc
       await manager.setSessionTier('sess_osr', 'takeover');
       expect(wc.getFrameRate()).toBe(30);
       expect(wc.isPainting()).toBe(true);
-      expect(commands.at(-1)).toEqual({
+      expect(commands).toContainEqual({
         method: 'Page.startScreencast',
         params: { format: 'jpeg', quality: 75, maxWidth: 1440, maxHeight: 1080, everyNthFrame: 1 },
       });
+      expect(commands.at(-1)?.method).toBe('Page.captureScreenshot');
 
       // Back to none -> stops screencast, stops painting, drops to 1 Hz!
       await manager.setSessionTier('sess_osr', 'none');

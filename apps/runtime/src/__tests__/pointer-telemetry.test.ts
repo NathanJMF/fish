@@ -436,7 +436,7 @@ async function connectOwnerWs(
       type: 'hello',
       clientId,
       clientName: `Test-${clientId}`,
-      clientVersion: '0.3.1',
+      clientVersion: '0.3.2',
       protocolMajor: OWNER_PROTOCOL_MAJOR,
       protocolMinor: OWNER_PROTOCOL_MINOR,
     }),
@@ -540,7 +540,7 @@ describe('Fish Runtime v0.3.1 — Live Agent Cursor & Click Telemetry (pointer.v
     const started = await runtime.start();
     const ownerToken = started.localOwnerToken!;
 
-    // 1. Verify /api/v1/owner/info advertises protocol v1.2, pointer.v1, and fishVersion 0.3.1
+    // 1. Verify /api/v1/owner/info advertises protocol v1.2, pointer.v1, and fishVersion 0.3.2
     const infoRes = await sendOwnerHttps({
       port: started.ownerAddress.port,
       method: 'GET',
@@ -549,7 +549,7 @@ describe('Fish Runtime v0.3.1 — Live Agent Cursor & Click Telemetry (pointer.v
     });
     expect(infoRes.status).toBe(200);
     expect(infoRes.json).toMatchObject({
-      fishVersion: '0.3.1',
+      fishVersion: '0.3.2',
       protocolMajor: 1,
       protocolMinor: 2,
     });

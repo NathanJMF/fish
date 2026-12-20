@@ -500,14 +500,18 @@ describe('Fish Owner Runtime — Pure-TS TLS 1.3, OwnerWsHub & OwnerTakeoverMana
         const welcome1 = await welcome1P;
         expect((welcome1.sessions as unknown[]).length).toBe(1);
 
-        // Subscribe client 1 to `thumb` (credit window = 1)
+        // Subscribe client 1 to `thumb` (credit window = 1) -> immediately receives crisp initial frame!
+        const initialBinP = waitForBinaryMessage(ws1);
         ws1.send(
           JSON.stringify({
             type: 'stream.subscribe',
             subscriptions: { stream_sess_1: 'thumb' },
           }),
         );
-        await new Promise((r) => setTimeout(r, 30));
+        const initialDecoded = decodeBinaryFrame(await initialBinP);
+        expect(initialDecoded.sessionId).toBe('stream_sess_1');
+        expect(initialDecoded.immediateCapture).toBe(true);
+        expect(initialDecoded.seq).toBe(1);
         expect(runtime.screencastManager.getStatus('stream_sess_1')?.effectiveTier).toBe('thumb');
 
         // Emit frame 1 -> delivered as valid binary frame ("FT" v1 JPEG)!
@@ -520,7 +524,7 @@ describe('Fish Owner Runtime — Pure-TS TLS 1.3, OwnerWsHub & OwnerTakeoverMana
         });
         const decoded1 = decodeBinaryFrame(await bin1P);
         expect(decoded1.sessionId).toBe('stream_sess_1');
-        expect(decoded1.seq).toBe(1);
+        expect(decoded1.seq).toBe(2);
         expect(decoded1.jpegBytes[0]).toBe(0xff);
         expect(decoded1.jpegBytes[1]).toBe(0xd8);
 
@@ -541,7 +545,7 @@ describe('Fish Owner Runtime — Pure-TS TLS 1.3, OwnerWsHub & OwnerTakeoverMana
         ws1.off('message', countBin);
 
         // Send cumulative stream.ack -> frame 3 now flows!
-        ws1.send(JSON.stringify({ type: 'stream.ack', sessionId: 'stream_sess_1', seq: 1 }));
+        ws1.send(JSON.stringify({ type: 'stream.ack', sessionId: 'stream_sess_1', seq: decoded1.seq }));
         await new Promise((r) => setTimeout(r, 20));
         const bin3P = waitForBinaryMessage(ws1);
         const jpeg3 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x07, 0x08, 0x09]);
@@ -551,7 +555,7 @@ describe('Fish Owner Runtime — Pure-TS TLS 1.3, OwnerWsHub & OwnerTakeoverMana
           metadata: { deviceWidth: 1280, deviceHeight: 800 },
         });
         const decoded3 = decodeBinaryFrame(await bin3P);
-        expect(decoded3.seq).toBe(2);
+        expect(decoded3.seq).toBe(3);
 
         // Client 2 connects & subscribes to `takeover` -> instant static tile paint from lastCleanFrame cache + max(tier) upgrades to `takeover`!
         const ws2 = await connectOwnerWs(started.ownerAddress.wsUrl, started.localOwnerToken!);
