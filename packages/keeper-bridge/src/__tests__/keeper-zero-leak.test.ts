@@ -885,6 +885,9 @@ describe('@fish/keeper-bridge — Zero-Leak Consumer Pipe, Redactor & Injector',
       expect(lifecycleEvents[1]).toBe('screencast:pause');
       expect(lifecycleEvents[2]).toBe('screencast:resume');
       expect(cdp.elements.get(101)?.value).toBe(routerPassword);
+      expect(
+        cdp.calls.some((c) => c.method === 'Input.insertText' && c.sessionId === undefined),
+      ).toBe(true);
 
       const rawBuf = Buffer.from(routerPassword, 'utf8');
       const trimmedBuf = Buffer.from(trimmedPassword, 'utf8');
@@ -1129,7 +1132,11 @@ describe('@fish/keeper-bridge — Zero-Leak Consumer Pipe, Redactor & Injector',
             return {} as T;
           }
 
-          if (method === 'Input.insertText' && sessionId === oopifSessionId) {
+          if (
+            method === 'Input.dispatchKeyEvent' &&
+            sessionId === oopifSessionId &&
+            params?.type === 'char'
+          ) {
             oopifInputValue += String(params?.text ?? '');
             return {} as T;
           }
@@ -1194,6 +1201,40 @@ describe('@fish/keeper-bridge — Zero-Leak Consumer Pipe, Redactor & Injector',
         tabTainted: true,
         submitted: false,
       });
+      expect(oopifInputValue).toBe(oopifPassword);
+      expect(
+        recordedCalls.some(
+          (c) => c.method === 'Input.insertText' && c.sessionId === oopifSessionId,
+        ),
+      ).toBe(false);
+      expect(
+        recordedCalls.some(
+          (c) => c.method === 'Runtime.evaluate' || c.method === 'Runtime.callFunctionOn',
+        ),
+      ).toBe(false);
+
+      const oopifKeyEvents = recordedCalls.filter(
+        (c) => c.method === 'Input.dispatchKeyEvent' && c.sessionId === oopifSessionId,
+      );
+      const oopifCharEvents = oopifKeyEvents.filter((c) => c.params?.type === 'char');
+      expect(oopifCharEvents).toHaveLength(Array.from(oopifPassword).length);
+      expect(oopifCharEvents.map((c) => String(c.params?.text ?? '')).join('')).toBe(
+        oopifPassword,
+      );
+
+      const oopifClearEvents = oopifKeyEvents.filter((c) => c.params?.type !== 'char');
+      expect(oopifClearEvents.map((c) => ({ type: c.params?.type, key: c.params?.key }))).toEqual([
+        { type: 'rawKeyDown', key: 'a' },
+        { type: 'keyUp', key: 'a' },
+        { type: 'rawKeyDown', key: 'Backspace' },
+        { type: 'keyUp', key: 'Backspace' },
+      ]);
+      for (const evt of oopifClearEvents) {
+        expect(evt.params?.windowsVirtualKeyCode).toBeUndefined();
+        expect(evt.params?.nativeVirtualKeyCode).toBeUndefined();
+        expect(evt.params?.commands).toBeUndefined();
+      }
+
       expect(redactor.getTaintedNodeRecords()).toContainEqual({
         backendNodeId: 901,
         frameId: oopifFrameId,
@@ -1250,6 +1291,440 @@ describe('@fish/keeper-bridge — Zero-Leak Consumer Pipe, Redactor & Injector',
       expect(childGuard.scrubText(`stillSha=${sha256Hex}`)).toBe(`stillSha=${REDACTED_PLACEHOLDER}`);
 
       childGuard.zeroize();
+      consumer.clearCredentials();
+    });
+
+    it('prefers DOM.getBoxModel().model.content over DOM.getContentQuads and respects parentCdpSessionId in resolveIframeOffset', async () => {
+      const redactor = new SessionRedactorGuard();
+      const parentSessionId = 'oopif-parent-l1';
+      const childSessionId = 'oopif-child-l2';
+      const childFrameId = 'frame_oopif_l2';
+      redactor.addTaintedNode(955, childFrameId, childSessionId);
+
+      const recordedCalls: Array<{
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      }> = [];
+      let failBoxModel = false;
+
+      const nestedCdp: CdpSessionTransport = {
+        on() {},
+        off() {},
+        async send<T = Record<string, unknown>>(
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ): Promise<T> {
+          recordedCalls.push({ method, params, sessionId });
+
+          if (method === 'DOM.getFrameOwner' && params?.frameId === childFrameId) {
+            expect(sessionId).toBe(parentSessionId);
+            return { backendNodeId: 77 } as T;
+          }
+
+          if (method === 'DOM.getBoxModel' && params?.backendNodeId === 77) {
+            expect(sessionId).toBe(parentSessionId);
+            if (failBoxModel) {
+              throw new Error('DOM.getBoxModel unavailable');
+            }
+            // Border box starts at (100, 200), while content box excludes 4px border + 8px padding on X and 6px border + 12px padding on Y -> (112, 218)
+            return {
+              model: {
+                border: [100, 200, 500, 200, 500, 500, 100, 500],
+                content: [112, 218, 488, 218, 488, 482, 112, 482],
+              },
+            } as T;
+          }
+
+          if (method === 'DOM.getContentQuads') {
+            if (sessionId === parentSessionId && params?.backendNodeId === 77) {
+              // Border-inclusive fallback quad at (100, 200) — must NOT be used when getBoxModel succeeds
+              return { quads: [[100, 200, 500, 200, 500, 500, 100, 500]] } as T;
+            }
+            if (sessionId === childSessionId && params?.backendNodeId === 955) {
+              return { quads: [[10, 20, 210, 20, 210, 50, 10, 50]] } as T;
+            }
+            return { quads: [] } as T;
+          }
+
+          if (method === 'Accessibility.getFullAXTree') {
+            return { nodes: [] } as T;
+          }
+
+          if (method === 'DOM.getDocument') {
+            return { root: { nodeId: 1, nodeType: 9, nodeName: '#document', children: [] } } as T;
+          }
+
+          return {} as T;
+        },
+      };
+
+      // 1. Primary path: prefers DOM.getBoxModel().model.content (112, 218) on parentCdpSessionId
+      const boxModelRects = await redactor.getRedactionRects(nestedCdp, [
+        {
+          cdpSessionId: childSessionId,
+          frameId: childFrameId,
+          parentCdpSessionId: parentSessionId,
+        },
+      ]);
+      expect(boxModelRects).toContainEqual({
+        x: 122,
+        y: 238,
+        width: 200,
+        height: 30,
+        backendNodeId: 955,
+        frameId: childFrameId,
+      });
+      expect(
+        recordedCalls.some(
+          (c) =>
+            c.method === 'DOM.getFrameOwner' &&
+            c.params?.frameId === childFrameId &&
+            c.sessionId === parentSessionId,
+        ),
+      ).toBe(true);
+      expect(
+        recordedCalls.some(
+          (c) =>
+            c.method === 'DOM.getBoxModel' &&
+            c.params?.backendNodeId === 77 &&
+            c.sessionId === parentSessionId,
+        ),
+      ).toBe(true);
+      expect(
+        recordedCalls.some(
+          (c) =>
+            c.method === 'DOM.getContentQuads' &&
+            c.params?.backendNodeId === 77 &&
+            c.sessionId === parentSessionId,
+        ),
+      ).toBe(false);
+
+      // 2. Fallback path: falls back to DOM.getContentQuads on parentCdpSessionId when DOM.getBoxModel fails
+      recordedCalls.length = 0;
+      failBoxModel = true;
+      const fallbackRects = await redactor.getRedactionRects(nestedCdp, [
+        {
+          cdpSessionId: childSessionId,
+          frameId: childFrameId,
+          parentCdpSessionId: parentSessionId,
+        },
+      ]);
+      expect(fallbackRects).toContainEqual({
+        x: 110,
+        y: 220,
+        width: 200,
+        height: 30,
+        backendNodeId: 955,
+        frameId: childFrameId,
+      });
+      expect(
+        recordedCalls.some(
+          (c) =>
+            c.method === 'DOM.getContentQuads' &&
+            c.params?.backendNodeId === 77 &&
+            c.sessionId === parentSessionId,
+        ),
+      ).toBe(true);
+    });
+
+    it('normalizes CRLF/LF to CR and dispatches Unicode code points individually via char events on OOPIF fillSecret', async () => {
+      const unicodeSecret = 'Ab\r\nC\n\u{1F510}Z';
+      const secretRef = makeSecretRef('oopif-unicode-newline-secret');
+      pipeServer.registerSecret(secretRef, {
+        origin: 'https://sso.example.local:8443',
+        field: 'password',
+        value: unicodeSecret,
+      });
+
+      const consumer = new KeeperConsumerClient({
+        pipePath: pipeServer.pipePath,
+        consumerId: CONSUMER_ID,
+        consumerSecret: CONSUMER_SECRET,
+      });
+      const injector = new ZeroLeakSecretInjector();
+      const redactor = new SessionRedactorGuard();
+      const lock = new InMemorySessionLock();
+
+      const oopifSessionId = 'oopif-session-unicode';
+      const oopifFrameId = 'frame_oopif_unicode';
+      const dispatchedChars: string[] = [];
+      let insertTextCalled = false;
+
+      const cdp: CdpSessionTransport = {
+        on() {},
+        off() {},
+        async send<T = Record<string, unknown>>(
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ): Promise<T> {
+          if (method === 'Page.getFrameTree' && sessionId === oopifSessionId) {
+            return {
+              frameTree: {
+                frame: {
+                  id: oopifFrameId,
+                  loaderId: 'loader_unicode_1',
+                  url: 'https://sso.example.local:8443/embed/login',
+                  securityOrigin: 'https://sso.example.local:8443',
+                },
+              },
+            } as T;
+          }
+          if (method === 'DOM.describeNode' && sessionId === oopifSessionId) {
+            return {
+              node: {
+                nodeId: 912,
+                backendNodeId: 912,
+                nodeType: 1,
+                nodeName: 'INPUT',
+                localName: 'input',
+                attributes: ['type', 'password'],
+                frameId: oopifFrameId,
+              },
+            } as T;
+          }
+          if (method === 'Input.insertText') {
+            insertTextCalled = true;
+            return {} as T;
+          }
+          if (
+            method === 'Input.dispatchKeyEvent' &&
+            sessionId === oopifSessionId &&
+            params?.type === 'char'
+          ) {
+            dispatchedChars.push(String(params.text ?? ''));
+            return {} as T;
+          }
+          if (method === 'Accessibility.getFullAXTree') {
+            return {
+              nodes: [
+                {
+                  nodeId: 'ax_912',
+                  backendDOMNodeId: 912,
+                  frameId: oopifFrameId,
+                  role: { value: 'textbox' },
+                  properties: [{ name: 'focused', value: { value: true } }],
+                },
+              ],
+            } as T;
+          }
+          return {} as T;
+        },
+      };
+
+      await injector.fillSecret({
+        cdp,
+        redactor,
+        lock,
+        consumer,
+        target: {
+          backendNodeId: 912,
+          frameId: oopifFrameId,
+          cdpSessionId: oopifSessionId,
+        },
+        secretRef,
+      });
+
+      expect(insertTextCalled).toBe(false);
+      expect(dispatchedChars).toEqual(['A', 'b', '\r', 'C', '\r', '\u{1F510}', 'Z']);
+      consumer.clearCredentials();
+    });
+
+    it('caches OOPIF isolated world, releases objectIds, fails closed when element rejected, and clears hijacked + target nodes via isolated world on FOCUS_JUMP_DETECTED', async () => {
+      const secretRef1 = makeSecretRef('oopif-iso-ok');
+      const secretRef2 = makeSecretRef('oopif-iso-rejected');
+      const secretRef3 = makeSecretRef('oopif-iso-focus-jump');
+      const secretRef4 = makeSecretRef('oopif-iso-detached-node');
+      pipeServer.registerSecret(secretRef1, {
+        origin: 'https://sso.example.local:8443',
+        field: 'password',
+        value: 'S3cr3t-Iso-1!',
+      });
+      pipeServer.registerSecret(secretRef2, {
+        origin: 'https://sso.example.local:8443',
+        field: 'password',
+        value: 'S3cr3t-Iso-2!',
+      });
+      pipeServer.registerSecret(secretRef3, {
+        origin: 'https://sso.example.local:8443',
+        field: 'password',
+        value: 'S3cr3t-Iso-3!',
+      });
+      pipeServer.registerSecret(secretRef4, {
+        origin: 'https://sso.example.local:8443',
+        field: 'password',
+        value: 'S3cr3t-Iso-4!',
+      });
+
+      const consumer = new KeeperConsumerClient({
+        pipePath: pipeServer.pipePath,
+        consumerId: CONSUMER_ID,
+        consumerSecret: CONSUMER_SECRET,
+      });
+      const injector = new ZeroLeakSecretInjector();
+      const redactor = new SessionRedactorGuard();
+      const lock = new InMemorySessionLock();
+
+      const oopifSessionId = 'oopif-session-isolated';
+      const oopifFrameId = 'frame_oopif_isolated';
+      let createWorldCount = 0;
+      let nextCtxId = 500;
+      let nextObjId = 0;
+      let insertReturnValue = true;
+      let focusJumpAfterInsert = false;
+      let detachOnResolveNode = false;
+      let axCallCount = 0;
+      const releasedObjectIds: string[] = [];
+      const resolvedNodes: number[] = [];
+      const charEvents: string[] = [];
+      const callSilentFlags: boolean[] = [];
+
+      const cdp: CdpSessionTransport = {
+        on() {},
+        off() {},
+        async send<T = Record<string, unknown>>(
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ): Promise<T> {
+          if (method === 'Page.getFrameTree' && sessionId === oopifSessionId) {
+            return {
+              frameTree: {
+                frame: {
+                  id: oopifFrameId,
+                  loaderId: 'loader_iso_1',
+                  url: 'https://sso.example.local:8443/embed/login',
+                  securityOrigin: 'https://sso.example.local:8443',
+                },
+              },
+            } as T;
+          }
+          if (method === 'DOM.describeNode' && sessionId === oopifSessionId) {
+            return {
+              node: {
+                nodeId: 930,
+                backendNodeId: 930,
+                nodeType: 1,
+                nodeName: 'INPUT',
+                localName: 'input',
+                attributes: ['type', 'password'],
+                frameId: oopifFrameId,
+              },
+            } as T;
+          }
+          if (method === 'Page.createIsolatedWorld' && sessionId === oopifSessionId) {
+            createWorldCount += 1;
+            nextCtxId += 1;
+            return { executionContextId: nextCtxId } as T;
+          }
+          if (method === 'DOM.resolveNode' && sessionId === oopifSessionId) {
+            resolvedNodes.push(Number(params?.backendNodeId ?? 0));
+            if (detachOnResolveNode) {
+              throw new Error('No node with given id found');
+            }
+            nextObjId += 1;
+            return { object: { objectId: `node-obj-${nextObjId}` } } as T;
+          }
+          if (method === 'Runtime.callFunctionOn' && sessionId === oopifSessionId) {
+            callSilentFlags.push(params?.silent === true);
+            const hasValArg = Array.isArray(params?.arguments) && params.arguments.length > 0;
+            return { result: { value: hasValArg ? insertReturnValue : true } } as T;
+          }
+          if (method === 'Runtime.releaseObject' && sessionId === oopifSessionId) {
+            releasedObjectIds.push(String(params?.objectId ?? ''));
+            return {} as T;
+          }
+          if (method === 'Input.dispatchKeyEvent' && params?.type === 'char') {
+            charEvents.push(String(params.text ?? ''));
+            return {} as T;
+          }
+          if (method === 'Accessibility.getFullAXTree') {
+            axCallCount += 1;
+            const focusedId = focusJumpAfterInsert && axCallCount % 2 === 0 ? 999 : 930;
+            return {
+              nodes: [
+                {
+                  nodeId: `ax_${focusedId}`,
+                  backendDOMNodeId: focusedId,
+                  frameId: oopifFrameId,
+                  role: { value: 'textbox' },
+                  properties: [{ name: 'focused', value: { value: true } }],
+                },
+              ],
+            } as T;
+          }
+          return {} as T;
+        },
+      };
+
+      // 1. Happy path: uses cached isolated world once for both clear + insert, releases both objectIds, zero char events
+      const okRes = await injector.fillSecret({
+        cdp,
+        redactor,
+        lock,
+        consumer,
+        target: { backendNodeId: 930, frameId: oopifFrameId, cdpSessionId: oopifSessionId },
+        secretRef: secretRef1,
+      });
+      expect(okRes.filled).toBe(true);
+      expect(createWorldCount).toBe(1);
+      expect(charEvents).toHaveLength(0);
+      expect(releasedObjectIds).toEqual(['node-obj-1', 'node-obj-2']);
+      expect(callSilentFlags.every(Boolean)).toBe(true);
+
+      // 2. Rejected target element (isolated world returns false): MUST fail closed with INVALID_TARGET_ELEMENT, zero char fallback
+      insertReturnValue = false;
+      await expect(
+        injector.fillSecret({
+          cdp,
+          redactor,
+          lock,
+          consumer,
+          target: { backendNodeId: 930, frameId: oopifFrameId, cdpSessionId: oopifSessionId },
+          secretRef: secretRef2,
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_TARGET_ELEMENT' });
+      expect(charEvents).toHaveLength(0);
+      expect(createWorldCount).toBe(1);
+
+      // 3. Post-insert FOCUS_JUMP_DETECTED: MUST clear BOTH hijacked node (999) and target node (930) via isolated world
+      insertReturnValue = true;
+      focusJumpAfterInsert = true;
+      axCallCount = 0;
+      resolvedNodes.length = 0;
+      await expect(
+        injector.fillSecret({
+          cdp,
+          redactor,
+          lock,
+          consumer,
+          target: { backendNodeId: 930, frameId: oopifFrameId, cdpSessionId: oopifSessionId },
+          secretRef: secretRef3,
+        }),
+      ).rejects.toMatchObject({ code: 'FOCUS_JUMP_DETECTED' });
+      // clear target(930), insert target(930), cleanup clear hijacked(999), cleanup clear target(930)
+      expect(resolvedNodes).toEqual([930, 930, 999, 930]);
+      expect(charEvents).toHaveLength(0);
+
+      // 4. Node detached mid-fill (`DOM.resolveNode` throws while `Page.createIsolatedWorld` succeeds):
+      //    MUST fail closed with INVALID_TARGET_ELEMENT and ZERO `type: 'char'` fallback!
+      focusJumpAfterInsert = false;
+      detachOnResolveNode = true;
+      axCallCount = 0;
+      await expect(
+        injector.fillSecret({
+          cdp,
+          redactor,
+          lock,
+          consumer,
+          target: { backendNodeId: 930, frameId: oopifFrameId, cdpSessionId: oopifSessionId },
+          secretRef: secretRef4,
+          clear: false,
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_TARGET_ELEMENT' });
+      expect(charEvents).toHaveLength(0);
       consumer.clearCredentials();
     });
   });

@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { FishAdblockEngine } from '@fish/adblock';
 import {
   AriaSnapshotEngine,
+  OopifTargetRegistry,
   SessionLockImpl,
   type BrowserActionDriver,
   type EpochSource,
@@ -162,6 +163,7 @@ export interface ManagedTab {
   readonly window: HeadlessBrowserWindowLike;
   readonly webContentsId: number;
   readonly cdp: CdpSessionTransport & { dispose(): void };
+  readonly oopifRegistry: OopifTargetRegistry;
   readonly snapshotEngine: AriaSnapshotEngine;
   readonly tabRedactor: RedactorGuard;
   driver: BrowserActionDriver | null;
@@ -212,6 +214,7 @@ export interface ManagedAgentSession {
   // Compatibility getters delegating to the active tab / shared monotonic epochSource
   readonly window: HeadlessBrowserWindowLike;
   readonly cdp: CdpSessionTransport & { dispose(): void };
+  readonly activeTabOopifRegistry: OopifTargetRegistry;
   readonly snapshotEngine: AriaSnapshotEngine;
   readonly activeTabRedactor: RedactorGuard;
   ariaEpoch: number;
@@ -379,20 +382,33 @@ function createTabRedactorScope(parent: RedactorGuard): RedactorGuard {
     return parent.createTabScope();
   }
   const tabNodes = new Set<number>();
+  type RedactorGuardWithOptionalOopif = RedactorGuard & {
+    getRedactionRects(
+      cdp: CdpSessionTransport,
+      oopifSessions?: readonly unknown[],
+    ): ReturnType<RedactorGuard['getRedactionRects']>;
+  };
   return {
     isSessionTainted: () => parent.isSessionTainted(),
     markTainted: () => parent.markTainted(),
     registerSecret: (bytes, field) => parent.registerSecret(bytes, field),
     isTaintedNode: (id) => tabNodes.has(id),
-    addTaintedNode: (id) => {
+    addTaintedNode: (id, frameId, cdpSessionId) => {
       if (Number.isInteger(id) && id > 0) {
         tabNodes.add(id);
+        parent.addTaintedNode(id, frameId, cdpSessionId);
       }
     },
     scrubText: (text) => parent.scrubText(text),
     assertEvaluateAllowed: () => parent.assertEvaluateAllowed(),
     assertActionAllowed: (action) => parent.assertActionAllowed(action),
-    getRedactionRects: (cdp) => parent.getRedactionRects(cdp),
+    getRedactionRects: ((
+      cdp: CdpSessionTransport,
+      oopifSessions?: readonly unknown[],
+    ) =>
+      oopifSessions !== undefined
+        ? (parent as RedactorGuardWithOptionalOopif).getRedactionRects(cdp, oopifSessions)
+        : parent.getRedactionRects(cdp)) as RedactorGuard['getRedactionRects'],
     zeroize: () => {
       tabNodes.clear();
     },
@@ -673,6 +689,7 @@ export class SessionManager {
         } catch {
           // Ignore transient window teardown errors during resize.
         }
+        tab.oopifRegistry.invalidateGeometryCache();
       }
     }
 
@@ -682,6 +699,12 @@ export class SessionManager {
         fallback: await this.applyTabViewportOverride(managed, tab, { width, height }, generation),
       })),
     );
+
+    for (const tab of tabsSnapshot) {
+      if (!tab.closing) {
+        tab.oopifRegistry.invalidateGeometryCache();
+      }
+    }
 
     if (managed.closed) {
       return null;
@@ -1099,6 +1122,9 @@ export class SessionManager {
       },
       get cdp(): CdpSessionTransport & { dispose(): void } {
         return resolveActiveTabOrFallback().cdp;
+      },
+      get activeTabOopifRegistry(): OopifTargetRegistry {
+        return resolveActiveTabOrFallback().oopifRegistry;
       },
       get snapshotEngine(): AriaSnapshotEngine {
         return resolveActiveTabOrFallback().snapshotEngine;
@@ -2062,7 +2088,13 @@ export class SessionManager {
     this.applyWebRtcPolicy(wc, initialUrl);
 
     const tabRedactor = createTabRedactorScope(managed.redactor);
-    const snapshotEngine = new AriaSnapshotEngine(cdp, tabRedactor, managed.epochSource);
+    const oopifRegistry = new OopifTargetRegistry(cdp);
+    const snapshotEngine = new AriaSnapshotEngine(
+      cdp,
+      tabRedactor,
+      managed.epochSource,
+      oopifRegistry,
+    );
     const createdAt = new Date(this.now()).toISOString();
 
     const tab: ManagedTab = {
@@ -2070,6 +2102,7 @@ export class SessionManager {
       window: win,
       webContentsId: wc.id,
       cdp,
+      oopifRegistry,
       snapshotEngine,
       tabRedactor,
       driver: null,
@@ -2099,6 +2132,7 @@ export class SessionManager {
     }
     if (wc.isDestroyed()) {
       snapshotEngine.dispose();
+      oopifRegistry.dispose();
       tabRedactor.zeroize();
       cdp.dispose();
       try {
@@ -2125,11 +2159,7 @@ export class SessionManager {
       await Promise.allSettled([
         cdp.send('Page.enable'),
         cdp.send('Log.enable'),
-        cdp.send('Target.setAutoAttach', {
-          autoAttach: true,
-          waitForDebuggerOnStart: false,
-          flatten: true,
-        }),
+        oopifRegistry.ensureAutoAttach(),
         cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }),
       ]);
       const syncSessionViewportOnFallback = options?.syncSessionViewportOnFallback ?? true;
@@ -2262,10 +2292,11 @@ export class SessionManager {
     managed.tabByWebContentsId.delete(tab.webContentsId);
     this.webContentsToSessionId.delete(tab.webContentsId);
 
-    // 7. Dispose per-tab driver, snapshot engine, tab-scoped redactor node sets, and CDP transport.
+    // 7. Dispose per-tab driver, snapshot engine, OOPIF registry, tab-scoped redactor node sets, and CDP transport.
     tab.driver?.dispose();
     tab.driver = null;
     tab.snapshotEngine.dispose();
+    tab.oopifRegistry.dispose();
     tab.tabRedactor.zeroize();
     tab.cdp.dispose();
 
@@ -3085,6 +3116,7 @@ export class SessionManager {
         this.applyWebRtcPolicy(wc, url);
         tab.url = url;
         tab.origin = extractOriginOrNull(url);
+        tab.oopifRegistry.invalidateGeometryCache();
         this.refreshTabMetadata(managed, tab);
 
         // Advance session epochSource ONLY for active tab; background tab only invalidates itself!
@@ -3109,6 +3141,7 @@ export class SessionManager {
       (_event: ElectronEventLike, url: string) => {
         tab.url = url;
         tab.origin = extractOriginOrNull(url);
+        tab.oopifRegistry.invalidateGeometryCache();
         this.refreshTabMetadata(managed, tab);
         this.notifySessionUpdated(managed.sessionId);
       },

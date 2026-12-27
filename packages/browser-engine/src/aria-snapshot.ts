@@ -1,9 +1,12 @@
 import {
   ELEMENT_REF_REGEX,
-  type CdpEventHandler,
   type CdpSessionTransport,
   type RedactorGuard,
 } from '@fish/protocol';
+import {
+  OopifTargetRegistry,
+  type AttachedOopifTarget,
+} from './oopif-registry.js';
 import { BrowserEngineError } from './session-lock.js';
 
 export type SnapshotMode = 'interactive' | 'full' | 'diff';
@@ -83,13 +86,6 @@ export interface AriaSnapshotResult {
   url: string;
   title: string;
   refs: ReadonlyMap<string, AriaRefEntry>;
-}
-
-interface AttachedIframeTarget {
-  cdpSessionId: string;
-  targetId: string;
-  url: string;
-  title: string;
 }
 
 interface CdpDomNode {
@@ -502,45 +498,20 @@ export class AriaSnapshotEngine {
   private readonly cdp: CdpSessionTransport;
   private readonly redactor: RedactorGuard;
   private readonly epochSource: EpochSource;
+  private readonly oopifRegistry: OopifTargetRegistry;
+  private readonly ownsOopifRegistry: boolean;
   private capturedAtEpoch = 0;
   private invalidated = false;
-  private autoAttachEnabled = false;
   private refs = new Map<string, AriaRefEntry>();
   private retiredRefs = new Set<string>();
   private previousBodyLines: string[] | null = null;
   private previousEpoch = 0;
-  private readonly attachedIframes = new Map<string, AttachedIframeTarget>();
-
-  private readonly onAttachedToTarget: CdpEventHandler = (params) => {
-    const sessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : undefined;
-    const targetInfo = params['targetInfo'] as Record<string, unknown> | undefined;
-    if (!sessionId || !targetInfo) {
-      return;
-    }
-    if (targetInfo['type'] === 'iframe') {
-      const targetId = typeof targetInfo['targetId'] === 'string' ? targetInfo['targetId'] : sessionId;
-      const url = typeof targetInfo['url'] === 'string' ? targetInfo['url'] : '';
-      const title = typeof targetInfo['title'] === 'string' ? targetInfo['title'] : '';
-      this.attachedIframes.set(sessionId, {
-        cdpSessionId: sessionId,
-        targetId,
-        url,
-        title,
-      });
-    }
-  };
-
-  private readonly onDetachedFromTarget: CdpEventHandler = (params) => {
-    const sessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : undefined;
-    if (sessionId) {
-      this.attachedIframes.delete(sessionId);
-    }
-  };
 
   public constructor(
     cdp: CdpSessionTransport,
     redactor: RedactorGuard,
     epochSource?: EpochSource,
+    oopifRegistry?: OopifTargetRegistry,
   ) {
     this.cdp = cdp;
     this.redactor = redactor;
@@ -556,14 +527,23 @@ export class AriaSnapshotEngine {
         },
       };
     }
-    this.cdp.on('Target.attachedToTarget', this.onAttachedToTarget);
-    this.cdp.on('Target.detachedFromTarget', this.onDetachedFromTarget);
+    if (oopifRegistry) {
+      this.oopifRegistry = oopifRegistry;
+      this.ownsOopifRegistry = false;
+    } else {
+      this.oopifRegistry = new OopifTargetRegistry(cdp);
+      this.ownsOopifRegistry = true;
+    }
   }
 
   public dispose(): void {
-    this.cdp.off('Target.attachedToTarget', this.onAttachedToTarget);
-    this.cdp.off('Target.detachedFromTarget', this.onDetachedFromTarget);
-    this.attachedIframes.clear();
+    if (this.ownsOopifRegistry) {
+      this.oopifRegistry.dispose();
+    }
+  }
+
+  public getOopifRegistry(): OopifTargetRegistry {
+    return this.oopifRegistry;
   }
 
   public getEpoch(): number {
@@ -599,15 +579,11 @@ export class AriaSnapshotEngine {
   }
 
   /**
-   * Returns all currently attached OOPIF iframe target descriptors.
+   * Returns all currently attached OOPIF iframe target descriptors,
+   * deterministically sorted by `(depth, attachSeq)`.
    */
-  public getAttachedIframeTargets(): ReadonlyArray<{
-    cdpSessionId: string;
-    targetId: string;
-    url: string;
-    title: string;
-  }> {
-    return Array.from(this.attachedIframes.values()).map((t) => ({ ...t }));
+  public getAttachedIframeTargets(): ReadonlyArray<AttachedOopifTarget> {
+    return this.oopifRegistry.getAttachedTargets();
   }
 
   /**
@@ -662,22 +638,11 @@ export class AriaSnapshotEngine {
   }
 
   /**
-   * Enables flattened `Target.setAutoAttach` so cross-origin OOPIF iframes attach automatically.
+   * Enables flattened recursive `Target.setAutoAttach` so cross-origin OOPIF iframes
+   * (including nested L2+ OOPIFs) attach automatically.
    */
   public async ensureIframeAutoAttach(): Promise<void> {
-    if (this.autoAttachEnabled) {
-      return;
-    }
-    try {
-      await this.cdp.send('Target.setAutoAttach', {
-        autoAttach: true,
-        waitForDebuggerOnStart: false,
-        flatten: true,
-      });
-      this.autoAttachEnabled = true;
-    } catch {
-      // Some minimal mock transports or restricted targets may not implement Target.setAutoAttach.
-    }
+    await this.oopifRegistry.ensureAutoAttach();
   }
 
   public async capture(options?: AriaSnapshotOptions): Promise<AriaSnapshotResult> {
@@ -777,8 +742,9 @@ export class AriaSnapshotEngine {
         }
       }
 
-      // Include any OOPIF targets attached via Target.attachedToTarget that were not in Page.getFrameTree.
-      for (const attached of this.attachedIframes.values()) {
+      // Include any OOPIF targets attached via Target.attachedToTarget that were not in Page.getFrameTree
+      // (including nested L2+ OOPIFs), deterministically ordered by (depth, attachSeq).
+      for (const attached of this.oopifRegistry.getAttachedTargets()) {
         if (usedAttachedSessions.has(attached.cdpSessionId)) {
           continue;
         }
@@ -791,6 +757,10 @@ export class AriaSnapshotEngine {
           attached.targetId,
           attached.cdpSessionId,
         );
+        const axFrameId = childNodes.find(
+          (n) => typeof n.frameId === 'string' && n.frameId.length > 0,
+        )?.frameId;
+        const resolvedFrameId = axFrameId ?? attached.targetId;
         const frameLabel = this.redactor.scrubText(
           attached.title || attached.url || attached.targetId,
         );
@@ -798,7 +768,7 @@ export class AriaSnapshotEngine {
         const childLines: string[] = [];
         this.renderFrameNodes({
           nodes: childNodes,
-          frameId: attached.targetId,
+          frameId: resolvedFrameId,
           cdpSessionId: attached.cdpSessionId,
           passwordBackendNodeIds: oopifSensitive.passwordIds,
           maskedBackendNodeIds: oopifSensitive.maskedIds,
@@ -915,8 +885,12 @@ export class AriaSnapshotEngine {
   private findAttachedSessionForFrame(
     frame: CdpFrameInfo,
     used: ReadonlySet<string>,
-  ): AttachedIframeTarget | undefined {
-    for (const target of this.attachedIframes.values()) {
+  ): AttachedOopifTarget | undefined {
+    const rootChildren = this.oopifRegistry
+      .getAttachedTargets()
+      .filter((t) => t.parentCdpSessionId === undefined);
+
+    for (const target of rootChildren) {
       if (used.has(target.cdpSessionId)) {
         continue;
       }
@@ -924,12 +898,12 @@ export class AriaSnapshotEngine {
         return target;
       }
     }
-    if (frame.url) {
-      for (const target of this.attachedIframes.values()) {
+    if (frame.url && frame.url !== 'about:blank') {
+      for (const target of rootChildren) {
         if (used.has(target.cdpSessionId)) {
           continue;
         }
-        if (target.url && target.url === frame.url) {
+        if (target.url && target.url !== 'about:blank' && target.url === frame.url) {
           return target;
         }
       }

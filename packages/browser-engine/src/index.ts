@@ -76,6 +76,30 @@ export {
 } from './actions.js';
 
 export {
+  OopifTargetRegistry,
+  MAX_OOPIF_DEPTH,
+  AUTO_ATTACH_DRAIN_TIMEOUT_MS,
+  GEOMETRY_CACHE_TTL_MS,
+  readSessionScrollOffset,
+  type AttachedOopifTarget,
+  type FrameViewportOffsetResult,
+  type OopifDetachListener,
+  type OopifHitTestOptions,
+  type OopifHitTestResult,
+  type OopifTargetRegistryOptions,
+} from './oopif-registry.js';
+
+export {
+  NON_TEXT_INPUT_TYPES,
+  dispatchTextCdp,
+  dispatchSingleKeyCdp,
+  clearFocusedInputOopifSafe,
+  resolveEditableNodeInSession,
+  type EditableNodeResolution,
+  type IsolatedWorldRunResult,
+} from './oopif-input.js';
+
+export {
   RemoteInputDispatcher,
   isBlockedHeadlessShortcut,
   type DispatchInsertTextResult,

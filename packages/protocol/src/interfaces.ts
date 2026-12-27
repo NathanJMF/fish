@@ -81,7 +81,7 @@ export interface RedactorGuard {
   markTainted(): void;
   registerSecret(secretBytes: Uint8Array, field: SecretField): void;
   isTaintedNode(backendNodeId: number): boolean;
-  addTaintedNode(backendNodeId: number): void;
+  addTaintedNode(backendNodeId: number, frameId?: string, cdpSessionId?: string): void;
   scrubText(text: string): string;
   assertEvaluateAllowed(): void;
   assertActionAllowed(action: GuardedAction | GuardedActionKind): void;

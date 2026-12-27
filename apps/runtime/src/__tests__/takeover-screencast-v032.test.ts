@@ -537,6 +537,7 @@ describe('Fish Runtime v0.3.2 — Instant Takeover Frame, Offscreen Focus, Scrol
         controlEpoch: acquired.controlEpoch,
         event: { kind: 'mouse', action: 'mouseMoved', x: 50, y: 50, modifiers: 0 },
       });
+      await vi.advanceTimersByTimeAsync(0);
       expect(
         wc.debugger.commands.filter((c) => c.method === 'Input.dispatchMouseEvent'),
       ).toHaveLength(1);
@@ -770,7 +771,7 @@ describe('Fish Runtime v0.3.2 — Instant Takeover Frame, Offscreen Focus, Scrol
           type: 'hello',
           clientId: 'client-a',
           clientName: 'Client A',
-          clientVersion: '0.3.3',
+          clientVersion: '0.3.4',
           protocolMajor: 1,
           protocolMinor: 2,
         }),
@@ -813,7 +814,7 @@ describe('Fish Runtime v0.3.2 — Instant Takeover Frame, Offscreen Focus, Scrol
           type: 'hello',
           clientId: 'client-b',
           clientName: 'Client B',
-          clientVersion: '0.3.3',
+          clientVersion: '0.3.4',
           protocolMajor: 1,
           protocolMinor: 2,
         }),
@@ -864,7 +865,7 @@ describe('Fish Runtime v0.3.2 — Instant Takeover Frame, Offscreen Focus, Scrol
           type: 'hello',
           clientId: 'client-c',
           clientName: 'Client C',
-          clientVersion: '0.3.3',
+          clientVersion: '0.3.4',
           protocolMajor: 1,
           protocolMinor: 2,
         }),

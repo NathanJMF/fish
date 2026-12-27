@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   RemoteInputDispatcher,
   SessionLockError,
+  type OopifTargetRegistry,
 } from '@fish/browser-engine';
 import { OwnerPlaneError } from '@fish/control-plane';
 import {
@@ -27,6 +28,7 @@ export const DEFAULT_TAKEOVER_ACQUIRE_TIMEOUT_MS = 5_000;
 export const MIN_TAKEOVER_ID_LENGTH = 16;
 export const MAX_HUMAN_NOTE_LENGTH = 1_000;
 export const CONTINUOUS_INPUT_MIN_INTERVAL_MS = Math.floor(1000 / 120); // 120 Hz
+const IN_FLIGHT_CONTINUOUS_AWAIT_MS = 500;
 
 export interface TakeoverAcquireParams {
   sessionId: SessionId;
@@ -97,6 +99,7 @@ interface SessionTakeoverRecord {
   pendingMouseMove: RemoteMouseEvent | null;
   pendingMouseWheel: RemoteMouseEvent | null;
   continuousTimer: ReturnType<typeof setTimeout> | null;
+  inFlightContinuous: Promise<void> | null;
   lastContinuousDispatchedMs: number;
   discreteQueue: DiscreteQueueEntry[];
   discreteDraining: boolean;
@@ -256,6 +259,7 @@ export class OwnerTakeoverManager {
       const prevClientId = rec.holderClientId;
       const prevLeaseId = rec.leaseId;
       const prevDispatcher = rec.dispatcher;
+      rec.dispatcher = null;
 
       this.clearTimers(rec);
       this.clearInputBuckets(rec);
@@ -263,7 +267,11 @@ export class OwnerTakeoverManager {
 
       try {
         if (prevDispatcher) {
-          await prevDispatcher.releaseAllHeld();
+          try {
+            await prevDispatcher.releaseAllHeld();
+          } finally {
+            prevDispatcher.dispose();
+          }
         }
         await managed.lock.releaseHumanTakeover({ pause: true });
         const nextEpoch = await managed.lock.acquireHumanTakeover({
@@ -280,6 +288,7 @@ export class OwnerTakeoverManager {
         rec.dispatcher = new RemoteInputDispatcher({
           cdp: managed.cdp,
           redactor: managed.activeTabRedactor,
+          oopifRegistry: managed.activeTabOopifRegistry,
         });
         this.armLeaseTimer(rec);
 
@@ -320,6 +329,7 @@ export class OwnerTakeoverManager {
         rec.holderClientName = null;
         rec.leaseId = null;
         rec.takeoverId = null;
+        rec.dispatcher?.dispose();
         rec.dispatcher = null;
         throw this.normalizeLockError(err);
       }
@@ -361,6 +371,7 @@ export class OwnerTakeoverManager {
     rec.dispatcher = new RemoteInputDispatcher({
       cdp: managed.cdp,
       redactor: managed.activeTabRedactor,
+      oopifRegistry: managed.activeTabOopifRegistry,
     });
     this.armLeaseTimer(rec);
 
@@ -448,7 +459,11 @@ export class OwnerTakeoverManager {
 
     try {
       if (dispatcher) {
-        await dispatcher.releaseAllHeld();
+        try {
+          await dispatcher.releaseAllHeld();
+        } finally {
+          dispatcher.dispose();
+        }
       }
 
       if (managed) {
@@ -559,8 +574,11 @@ export class OwnerTakeoverManager {
     }
     const prevHolder = rec.holderClientId;
     const prevLeaseId = rec.leaseId;
+    const prevDispatcher = rec.dispatcher;
+    rec.dispatcher = null;
     this.clearTimers(rec);
     this.clearInputBuckets(rec);
+    prevDispatcher?.dispose();
     this.records.delete(sessionId);
 
     if (prevLeaseId) {
@@ -580,6 +598,7 @@ export class OwnerTakeoverManager {
     sessionId: SessionId,
     newCdp: CdpSessionTransport,
     newTabRedactor: RedactorGuard,
+    newOopifRegistry?: OopifTargetRegistry,
   ): Promise<void> {
     const rec = this.records.get(sessionId);
     if (!rec || (rec.status !== 'active' && rec.status !== 'grace_disconnected')) {
@@ -592,18 +611,27 @@ export class OwnerTakeoverManager {
     }
     rec.pendingMouseMove = null;
     rec.pendingMouseWheel = null;
+    rec.inFlightContinuous = null;
 
     const prevDispatcher = rec.dispatcher;
+    rec.dispatcher = null;
     if (prevDispatcher) {
-      await prevDispatcher.releaseAllHeld().catch(() => undefined);
+      try {
+        await prevDispatcher.releaseAllHeld().catch(() => undefined);
+      } finally {
+        prevDispatcher.dispose();
+      }
     }
 
     if (rec.status !== 'active' && rec.status !== 'grace_disconnected') {
       return;
     }
+    const resolvedOopifRegistry =
+      newOopifRegistry ?? this.sessionManager.getSession(sessionId)?.activeTabOopifRegistry;
     rec.dispatcher = new RemoteInputDispatcher({
       cdp: newCdp,
       redactor: newTabRedactor,
+      ...(resolvedOopifRegistry !== undefined ? { oopifRegistry: resolvedOopifRegistry } : {}),
     });
     if (rec.status === 'active') {
       const currentManaged = this.sessionManager.getSession(sessionId);
@@ -794,6 +822,27 @@ export class OwnerTakeoverManager {
       return;
     }
 
+    // Synchronously snapshot/clear pending continuous events that must be ordered
+    // strictly before discrete press/release actions.
+    let prePressWheel: RemoteMouseEvent | null = null;
+    let preReleaseMove: RemoteMouseEvent | null = null;
+    if (event.kind === 'mouse' && event.action === 'mousePressed') {
+      rec.pendingMouseMove = null;
+      prePressWheel = rec.pendingMouseWheel;
+      rec.pendingMouseWheel = null;
+      if (rec.continuousTimer !== null) {
+        clearTimeout(rec.continuousTimer);
+        rec.continuousTimer = null;
+      }
+    } else if (event.kind === 'mouse' && event.action === 'mouseReleased') {
+      preReleaseMove = rec.pendingMouseMove;
+      rec.pendingMouseMove = null;
+      if (!rec.pendingMouseWheel && rec.continuousTimer !== null) {
+        clearTimeout(rec.continuousTimer);
+        rec.continuousTimer = null;
+      }
+    }
+
     // Discrete bucket: guaranteed-order FIFO (never dropped by rapid mouse moves!)
     this.enqueueDiscrete(rec, async () => {
       if (rec.status !== 'active' || rec.leaseId !== params.leaseId) {
@@ -808,6 +857,12 @@ export class OwnerTakeoverManager {
 
       switch (event.kind) {
         case 'mouse': {
+          if (prePressWheel) {
+            await dispatcher.dispatchMouse(prePressWheel, currentManaged.viewport).catch(() => undefined);
+          }
+          if (preReleaseMove) {
+            await dispatcher.dispatchMouse(preReleaseMove, currentManaged.viewport).catch(() => undefined);
+          }
           const result = await dispatcher.dispatchMouse(event, currentManaged.viewport);
           if (result.selectOpened && rec.holderClientId) {
             this.onSelectOpened?.(rec.holderClientId, {
@@ -847,6 +902,8 @@ export class OwnerTakeoverManager {
           if (wc.isDestroyed()) {
             return;
           }
+          dispatcher.resetNavigationState();
+          currentManaged.activeTabOopifRegistry.invalidateGeometryCache();
           if (event.action === 'back') {
             const canBack = wc.navigationHistory
               ? wc.navigationHistory.canGoBack()
@@ -875,6 +932,7 @@ export class OwnerTakeoverManager {
             const validatedUrl = AllowedNavigationUrlSchema.parse(event.url);
             await wc.loadURL(validatedUrl).catch(() => undefined);
           }
+          currentManaged.activeTabOopifRegistry.invalidateGeometryCache();
           break;
         }
       }
@@ -885,6 +943,8 @@ export class OwnerTakeoverManager {
     for (const rec of this.records.values()) {
       this.clearTimers(rec);
       this.clearInputBuckets(rec);
+      rec.dispatcher?.dispose();
+      rec.dispatcher = null;
     }
     this.records.clear();
   }
@@ -900,7 +960,12 @@ export class OwnerTakeoverManager {
   }
 
   private scheduleContinuousFlush(rec: SessionTakeoverRecord): void {
-    if (rec.continuousTimer !== null) {
+    if (
+      rec.continuousTimer !== null ||
+      rec.inFlightContinuous !== null ||
+      rec.discreteDraining ||
+      rec.discreteQueue.length > 0
+    ) {
       return;
     }
     const elapsed = this.now() - rec.lastContinuousDispatchedMs;
@@ -908,6 +973,13 @@ export class OwnerTakeoverManager {
 
     const flush = (): void => {
       rec.continuousTimer = null;
+      if (
+        rec.inFlightContinuous !== null ||
+        rec.discreteDraining ||
+        rec.discreteQueue.length > 0
+      ) {
+        return;
+      }
       const nextMove = rec.pendingMouseMove;
       const nextWheel = rec.pendingMouseWheel;
       rec.pendingMouseMove = null;
@@ -919,12 +991,30 @@ export class OwnerTakeoverManager {
       }
       rec.lastContinuousDispatchedMs = this.now();
       const viewport = currentManaged.viewport;
-      if (nextMove) {
-        void dispatcher.dispatchMouse(nextMove, viewport).catch(() => undefined);
-      }
-      if (nextWheel) {
-        void dispatcher.dispatchMouse(nextWheel, viewport).catch(() => undefined);
-      }
+      let runPromise!: Promise<void>;
+      runPromise = (async () => {
+        if (nextMove) {
+          await dispatcher.dispatchMouse(nextMove, viewport).catch(() => undefined);
+        }
+        if (nextWheel && rec.status === 'active' && rec.dispatcher === dispatcher) {
+          const latestManaged = this.sessionManager.getSession(rec.sessionId);
+          if (latestManaged) {
+            await dispatcher.dispatchMouse(nextWheel, latestManaged.viewport).catch(() => undefined);
+          }
+        }
+      })().finally(() => {
+        if (rec.inFlightContinuous === runPromise) {
+          rec.inFlightContinuous = null;
+        }
+        if (
+          rec.status === 'active' &&
+          rec.dispatcher === dispatcher &&
+          (rec.pendingMouseMove || rec.pendingMouseWheel)
+        ) {
+          this.scheduleContinuousFlush(rec);
+        }
+      });
+      rec.inFlightContinuous = runPromise;
     };
 
     if (delay === 0) {
@@ -947,6 +1037,24 @@ export class OwnerTakeoverManager {
     void (async () => {
       try {
         while (rec.discreteQueue.length > 0) {
+          if (rec.inFlightContinuous !== null) {
+            const pendingContinuous = rec.inFlightContinuous;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              pendingContinuous.catch(() => undefined),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, IN_FLIGHT_CONTINUOUS_AWAIT_MS);
+                timer.unref?.();
+              }),
+            ]);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+            }
+            if (rec.inFlightContinuous === pendingContinuous) {
+              // Unstick if a continuous move/wheel CDP ACK stalled in Chromium OSR.
+              rec.inFlightContinuous = null;
+            }
+          }
           const next = rec.discreteQueue.shift();
           if (!next) continue;
           try {
@@ -957,6 +1065,9 @@ export class OwnerTakeoverManager {
         }
       } finally {
         rec.discreteDraining = false;
+        if (rec.status === 'active' && (rec.pendingMouseMove || rec.pendingMouseWheel)) {
+          this.scheduleContinuousFlush(rec);
+        }
       }
     })();
   }
@@ -988,7 +1099,11 @@ export class OwnerTakeoverManager {
     let pauseReason: string | null = null;
     try {
       if (dispatcher) {
-        await dispatcher.releaseAllHeld();
+        try {
+          await dispatcher.releaseAllHeld();
+        } finally {
+          dispatcher.dispose();
+        }
       }
 
       const managed = this.sessionManager.getSession(sessionId);
@@ -1082,6 +1197,7 @@ export class OwnerTakeoverManager {
   private clearInputBuckets(rec: SessionTakeoverRecord): void {
     rec.pendingMouseMove = null;
     rec.pendingMouseWheel = null;
+    rec.inFlightContinuous = null;
     if (rec.continuousTimer !== null) {
       clearTimeout(rec.continuousTimer);
       rec.continuousTimer = null;
@@ -1119,6 +1235,7 @@ export class OwnerTakeoverManager {
         pendingMouseMove: null,
         pendingMouseWheel: null,
         continuousTimer: null,
+        inFlightContinuous: null,
         lastContinuousDispatchedMs: 0,
         discreteQueue: [],
         discreteDraining: false,

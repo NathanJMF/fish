@@ -40,6 +40,16 @@ import {
   type SnapshotMode,
 } from './aria-snapshot.js';
 import {
+  clearFocusedInputOopifSafe,
+  dispatchSingleKeyCdp,
+  dispatchTextCdp,
+  resolveEditableNodeInSession,
+} from './oopif-input.js';
+import {
+  queryNodeForLocationSafe,
+  readSessionScrollOffset,
+} from './oopif-registry.js';
+import {
   BrowserEngineError,
   SessionLockError,
   SessionLockImpl,
@@ -246,6 +256,7 @@ interface CdpLayoutMetricsResponse {
 interface OopifRedactionSessionArg {
   cdpSessionId: string;
   frameId?: string;
+  parentCdpSessionId?: string;
   offsetX?: number;
   offsetY?: number;
 }
@@ -274,32 +285,6 @@ interface CdpNavigationHistoryResponse {
     title?: string;
   }>;
 }
-
-const MODIFIER_BITS: Record<KeyModifier, number> = {
-  Alt: 1,
-  Control: 2,
-  Meta: 4,
-  Shift: 8,
-};
-
-const SPECIAL_KEY_CODES: Readonly<Record<string, { code: string; keyCode: number; text?: string }>> = {
-  Enter: { code: 'Enter', keyCode: 13, text: '\r' },
-  Tab: { code: 'Tab', keyCode: 9 },
-  Escape: { code: 'Escape', keyCode: 27 },
-  Backspace: { code: 'Backspace', keyCode: 8 },
-  Delete: { code: 'Delete', keyCode: 46 },
-  Insert: { code: 'Insert', keyCode: 45 },
-  ArrowUp: { code: 'ArrowUp', keyCode: 38 },
-  ArrowDown: { code: 'ArrowDown', keyCode: 40 },
-  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
-  ArrowRight: { code: 'ArrowRight', keyCode: 39 },
-  Home: { code: 'Home', keyCode: 36 },
-  End: { code: 'End', keyCode: 35 },
-  PageUp: { code: 'PageUp', keyCode: 33 },
-  PageDown: { code: 'PageDown', keyCode: 34 },
-  Space: { code: 'Space', keyCode: 32, text: ' ' },
-  ' ': { code: 'Space', keyCode: 32, text: ' ' },
-};
 
 const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   /\.kdbx($|\.)/i,
@@ -680,8 +665,8 @@ async function getElementBoxViaCdp(
 
 /**
  * Resolves an element's top-level CSS viewport bounding box and center via browser-process CDP
- * (`DOM.getBoxModel` / `DOM.getContentQuads`), adding OOPIF iframe offsets when `entry.cdpSessionId`
- * is present. Zero page JS or DOM injection.
+ * (`DOM.getBoxModel` / `DOM.getContentQuads`), adding cumulative OOPIF iframe offsets when
+ * `entry.cdpSessionId` is present. Zero page JS or DOM injection.
  */
 export async function resolveElementViewportBox(
   cdp: CdpSessionTransport,
@@ -694,6 +679,19 @@ export async function resolveElementViewportBox(
   }
   if (!entry.cdpSessionId) {
     return localBox;
+  }
+  const registryOffset = await snapshotEngine
+    .getOopifRegistry()
+    .resolveViewportOffset(entry.cdpSessionId, entry.frameId);
+  if (registryOffset.found) {
+    return {
+      x: localBox.x + registryOffset.offsetX,
+      y: localBox.y + registryOffset.offsetY,
+      width: localBox.width,
+      height: localBox.height,
+      cx: localBox.cx + registryOffset.offsetX,
+      cy: localBox.cy + registryOffset.offsetY,
+    };
   }
   const fallbackTargetId = snapshotEngine
     .getAttachedIframeTargets()
@@ -1112,38 +1110,63 @@ export class BrowserActionDriver {
       const pointerBox = this.onPointer
         ? await this.toViewportElementBox(entry, box)
         : null;
-      await this.cdp.send(
-        'Input.dispatchMouseEvent',
-        { type: 'mouseMoved', x: box.cx, y: box.cy, button: 'none', buttons: 0 },
-        entry.cdpSessionId,
-      );
 
-      for (let i = 1; i <= clickCount; i += 1) {
-        assertNotAborted(signal);
-        await this.cdp.send(
-          'Input.dispatchMouseEvent',
-          {
-            type: 'mousePressed',
-            x: box.cx,
-            y: box.cy,
-            button,
-            buttons: buttonsMask,
-            clickCount: i,
-          },
+      // OSR-safe editable OOPIF focus guard: avoid raw mousePressed on editable OOPIF controls.
+      let focusedViaEditableGuard = false;
+      if (button === 'left' && entry.cdpSessionId !== undefined) {
+        const editable = await resolveEditableNodeInSession(
+          this.cdp,
+          entry.backendNodeId,
           entry.cdpSessionId,
         );
+        if (editable.editable) {
+          try {
+            await this.cdp.send(
+              'DOM.focus',
+              { backendNodeId: editable.focusBackendNodeId },
+              entry.cdpSessionId,
+            );
+            focusedViaEditableGuard = true;
+          } catch {
+            // Fall through gracefully if node detached.
+          }
+        }
+      }
+
+      if (!focusedViaEditableGuard) {
         await this.cdp.send(
           'Input.dispatchMouseEvent',
-          {
-            type: 'mouseReleased',
-            x: box.cx,
-            y: box.cy,
-            button,
-            buttons: 0,
-            clickCount: i,
-          },
+          { type: 'mouseMoved', x: box.cx, y: box.cy, button: 'none', buttons: 0 },
           entry.cdpSessionId,
         );
+
+        for (let i = 1; i <= clickCount; i += 1) {
+          assertNotAborted(signal);
+          await this.cdp.send(
+            'Input.dispatchMouseEvent',
+            {
+              type: 'mousePressed',
+              x: box.cx,
+              y: box.cy,
+              button,
+              buttons: buttonsMask,
+              clickCount: i,
+            },
+            entry.cdpSessionId,
+          );
+          await this.cdp.send(
+            'Input.dispatchMouseEvent',
+            {
+              type: 'mouseReleased',
+              x: box.cx,
+              y: box.cy,
+              button,
+              buttons: 0,
+              clickCount: i,
+            },
+            entry.cdpSessionId,
+          );
+        }
       }
 
       assertNotAborted(signal);
@@ -1194,33 +1217,102 @@ export class BrowserActionDriver {
         await this.assertCoordinateClickNotTainted(input.x, input.y, signal);
       }
 
-      const buttonsMask = button === 'left' ? 1 : button === 'right' ? 2 : 4;
-      await this.cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: input.x,
-        y: input.y,
-        button: 'none',
-        buttons: 0,
-      });
+      let dispatchSessionId: string | undefined;
+      let dispatchX = input.x;
+      let dispatchY = input.y;
+      let focusedViaEditableGuard = false;
 
-      for (let i = 1; i <= clickCount; i += 1) {
-        assertNotAborted(signal);
-        await this.cdp.send('Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: input.x,
-          y: input.y,
-          button,
-          buttons: buttonsMask,
-          clickCount: i,
-        });
-        await this.cdp.send('Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: input.x,
-          y: input.y,
-          button,
-          buttons: 0,
-          clickCount: i,
-        });
+      const oopifRegistry = this.snapshotEngine.getOopifRegistry();
+      if (oopifRegistry.hasAttachedTargets()) {
+        const viewport =
+          (await this.resolveCurrentViewport()) ?? {
+            width: Math.max(1280, Math.ceil(input.x) + 1),
+            height: Math.max(800, Math.ceil(input.y) + 1),
+          };
+        const hit = await oopifRegistry.hitTestPoint(input.x, input.y, viewport, { fresh: true });
+        dispatchSessionId = hit.cdpSessionId;
+        dispatchX = hit.localX;
+        dispatchY = hit.localY;
+
+        if (button === 'left' && dispatchSessionId !== undefined) {
+          try {
+            const { pageX, pageY } = await readSessionScrollOffset(this.cdp, dispatchSessionId);
+            const maxX = Math.max(0, Math.floor(hit.frameWidth) - 1);
+            const maxY = Math.max(0, Math.floor(hit.frameHeight) - 1);
+            const clampedLocalX = Math.min(maxX, Math.max(0, Math.round(dispatchX)));
+            const clampedLocalY = Math.min(maxY, Math.max(0, Math.round(dispatchY)));
+            const located = await queryNodeForLocationSafe(
+              this.cdp,
+              {
+                x: Math.round(clampedLocalX + pageX),
+                y: Math.round(clampedLocalY + pageY),
+                includeUserAgentShadowDOM: false,
+                ignorePointerEventsNone: false,
+              },
+              dispatchSessionId,
+            );
+            if (typeof located?.backendNodeId === 'number' && located.backendNodeId > 0) {
+              const editable = await resolveEditableNodeInSession(
+                this.cdp,
+                located.backendNodeId,
+                dispatchSessionId,
+              );
+              if (editable.editable) {
+                await this.cdp.send(
+                  'DOM.focus',
+                  { backendNodeId: editable.focusBackendNodeId },
+                  dispatchSessionId,
+                );
+                focusedViaEditableGuard = true;
+              }
+            }
+          } catch {
+            // Fall through gracefully when DOM.getNodeForLocation or DOM.focus is unavailable.
+          }
+        }
+      }
+
+      if (!focusedViaEditableGuard) {
+        const buttonsMask = button === 'left' ? 1 : button === 'right' ? 2 : 4;
+        await this.cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseMoved',
+            x: dispatchX,
+            y: dispatchY,
+            button: 'none',
+            buttons: 0,
+          },
+          dispatchSessionId,
+        );
+
+        for (let i = 1; i <= clickCount; i += 1) {
+          assertNotAborted(signal);
+          await this.cdp.send(
+            'Input.dispatchMouseEvent',
+            {
+              type: 'mousePressed',
+              x: dispatchX,
+              y: dispatchY,
+              button,
+              buttons: buttonsMask,
+              clickCount: i,
+            },
+            dispatchSessionId,
+          );
+          await this.cdp.send(
+            'Input.dispatchMouseEvent',
+            {
+              type: 'mouseReleased',
+              x: dispatchX,
+              y: dispatchY,
+              button,
+              buttons: 0,
+              clickCount: i,
+            },
+            dispatchSessionId,
+          );
+        }
       }
 
       assertNotAborted(signal);
@@ -1295,13 +1387,34 @@ export class BrowserActionDriver {
       this.syncControlEpoch(controlEpoch);
       assertNotAborted(signal);
 
-      await this.cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: input.x,
-        y: input.y,
-        button: 'none',
-        buttons: 0,
-      });
+      let dispatchSessionId: string | undefined;
+      let dispatchX = input.x;
+      let dispatchY = input.y;
+
+      const oopifRegistry = this.snapshotEngine.getOopifRegistry();
+      if (oopifRegistry.hasAttachedTargets()) {
+        const viewport =
+          (await this.resolveCurrentViewport()) ?? {
+            width: Math.max(1280, Math.ceil(input.x) + 1),
+            height: Math.max(800, Math.ceil(input.y) + 1),
+          };
+        const hit = await oopifRegistry.hitTestPoint(input.x, input.y, viewport, { fresh: false });
+        dispatchSessionId = hit.cdpSessionId;
+        dispatchX = hit.localX;
+        dispatchY = hit.localY;
+      }
+
+      await this.cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseMoved',
+          x: dispatchX,
+          y: dispatchY,
+          button: 'none',
+          buttons: 0,
+        },
+        dispatchSessionId,
+      );
 
       assertNotAborted(signal);
       await this.emitPointer(signal, {
@@ -1341,18 +1454,13 @@ export class BrowserActionDriver {
         : null;
 
       if (input.clear) {
-        // Select-all + Backspace (never uses clipboard cut/copy).
-        await this.dispatchSingleKey('a', ['Control'], entry.cdpSessionId);
-        await this.dispatchSingleKey('Backspace', [], entry.cdpSessionId);
+        // Select-all + Delete (OSR-safe on OOPIFs, never uses clipboard cut/copy).
+        await clearFocusedInputOopifSafe(this.cdp, this.redactor, entry.cdpSessionId);
       }
 
       assertNotAborted(signal);
       if (input.text.length > 0) {
-        await this.cdp.send(
-          'Input.insertText',
-          { text: input.text },
-          entry.cdpSessionId,
-        );
+        await dispatchTextCdp(this.cdp, input.text, entry.cdpSessionId);
       }
 
       if (input.submit) {
@@ -1439,9 +1547,9 @@ export class BrowserActionDriver {
       }
 
       if (!selectedViaDom) {
-        // Tainted session fallback: zero JS execution — typeahead first value + Enter.
+        // Tainted session fallback: zero JS execution — OSR-safe typeahead first value + Enter.
         const firstVal = input.values[0]!;
-        await this.cdp.send('Input.insertText', { text: firstVal }, entry.cdpSessionId);
+        await dispatchTextCdp(this.cdp, firstVal, entry.cdpSessionId);
         await this.dispatchSingleKey('Enter', [], entry.cdpSessionId);
       }
 
@@ -1572,6 +1680,7 @@ export class BrowserActionDriver {
           },
           targetSessionId,
         );
+        this.snapshotEngine.getOopifRegistry().invalidateGeometryCache();
       }
 
       assertNotAborted(signal);
@@ -1760,7 +1869,8 @@ export class BrowserActionDriver {
       assertNotAborted(signal);
       let pngBuffer: Buffer = Buffer.from(captureResp.data, 'base64');
 
-      // Resolve any attached OOPIF iframe viewport offsets once for both redaction masks and SoM boxes.
+      // Ensure nested OOPIF auto-attach has settled before resolving offsets for redaction masks and SoM boxes.
+      await this.snapshotEngine.ensureIframeAutoAttach();
       const { oopifSessions, oopifOffsetBySession } = await this.buildOopifRedactionSessions();
 
       // 1. ALWAYS fetch and paint opaque DPI-scaled redaction masks FIRST.
@@ -2033,56 +2143,7 @@ export class BrowserActionDriver {
     modifiers: readonly KeyModifier[],
     cdpSessionId?: string,
   ): Promise<void> {
-    let modifierMask = 0;
-    for (const mod of modifiers) {
-      modifierMask |= MODIFIER_BITS[mod];
-    }
-
-    const special = SPECIAL_KEY_CODES[key];
-    const hasCommandModifier =
-      modifiers.includes('Control') ||
-      modifiers.includes('Meta') ||
-      modifiers.includes('Alt');
-
-    const isPrintable = !hasCommandModifier && key.length === 1;
-    const text = special?.text ?? (isPrintable ? key : undefined);
-    const code =
-      special?.code ??
-      (key.length === 1 && /[a-z]/i.test(key)
-        ? `Key${key.toUpperCase()}`
-        : key.length === 1 && /[0-9]/.test(key)
-          ? `Digit${key}`
-          : key);
-    const windowsVirtualKeyCode =
-      special?.keyCode ??
-      (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-
-    await this.cdp.send(
-      'Input.dispatchKeyEvent',
-      {
-        type: text ? 'keyDown' : 'rawKeyDown',
-        key,
-        code,
-        windowsVirtualKeyCode,
-        nativeVirtualKeyCode: windowsVirtualKeyCode,
-        modifiers: modifierMask,
-        ...(text !== undefined ? { text, unmodifiedText: text } : {}),
-      },
-      cdpSessionId,
-    );
-
-    await this.cdp.send(
-      'Input.dispatchKeyEvent',
-      {
-        type: 'keyUp',
-        key,
-        code,
-        windowsVirtualKeyCode,
-        nativeVirtualKeyCode: windowsVirtualKeyCode,
-        modifiers: modifierMask,
-      },
-      cdpSessionId,
-    );
+    await dispatchSingleKeyCdp(this.cdp, this.redactor, key, modifiers, cdpSessionId);
   }
 
   private async scrollIntoViewSafe(entry: AriaRefEntry): Promise<void> {
@@ -2107,6 +2168,19 @@ export class BrowserActionDriver {
   ): Promise<ElementViewportBox> {
     if (!entry.cdpSessionId) {
       return localBox;
+    }
+    const registryOffset = await this.snapshotEngine
+      .getOopifRegistry()
+      .resolveViewportOffset(entry.cdpSessionId, entry.frameId);
+    if (registryOffset.found) {
+      return {
+        x: localBox.x + registryOffset.offsetX,
+        y: localBox.y + registryOffset.offsetY,
+        width: localBox.width,
+        height: localBox.height,
+        cx: localBox.cx + registryOffset.offsetX,
+        cy: localBox.cy + registryOffset.offsetY,
+      };
     }
     const fallbackTargetId = this.snapshotEngine
       .getAttachedIframeTargets()
@@ -2208,13 +2282,21 @@ export class BrowserActionDriver {
     oopifSessions: OopifRedactionSessionArg[];
     oopifOffsetBySession: Map<string, { offsetX: number; offsetY: number }>;
     unverifiedFrameIds: Set<string>;
+    unverifiedSessionByFrameId: Map<string, string>;
   }> {
-    const attachedIframes = this.snapshotEngine.getAttachedIframeTargets();
+    const registry = this.snapshotEngine.getOopifRegistry();
+    const attachedIframes = registry.getAttachedTargets();
     const oopifSessions: OopifRedactionSessionArg[] = [];
     const oopifOffsetBySession = new Map<string, { offsetX: number; offsetY: number }>();
     const unverifiedFrameIds = new Set<string>();
+    const unverifiedSessionByFrameId = new Map<string, string>();
     if (attachedIframes.length === 0) {
-      return { oopifSessions, oopifOffsetBySession, unverifiedFrameIds };
+      return {
+        oopifSessions,
+        oopifOffsetBySession,
+        unverifiedFrameIds,
+        unverifiedSessionByFrameId,
+      };
     }
 
     const frameIdByCdpSession = new Map<string, string>();
@@ -2265,19 +2347,24 @@ export class BrowserActionDriver {
 
     for (const iframeTarget of attachedIframes) {
       let resolvedFrameId = frameIdByCdpSession.get(iframeTarget.cdpSessionId);
-      if (!resolvedFrameId) {
+      if (!resolvedFrameId && iframeTarget.parentCdpSessionId === undefined) {
         const frames = await ensureChildFrames();
         const exactMatch = frames.find((f) => f.id === iframeTarget.targetId);
         const urlMatch =
           exactMatch ??
-          (iframeTarget.url ? frames.find((f) => f.url === iframeTarget.url) : undefined);
+          (iframeTarget.url && iframeTarget.url !== 'about:blank'
+            ? frames.find((f) => f.url === iframeTarget.url)
+            : undefined);
         resolvedFrameId = urlMatch?.id ?? iframeTarget.targetId;
       }
-
-      let resolvedOffset = await resolveFrameOwnerOffsetOnce(this.cdp, resolvedFrameId);
-      if (!resolvedOffset.found && iframeTarget.targetId !== resolvedFrameId) {
-        resolvedOffset = await resolveFrameOwnerOffsetOnce(this.cdp, iframeTarget.targetId);
+      if (!resolvedFrameId) {
+        resolvedFrameId = iframeTarget.targetId;
       }
+
+      const resolvedOffset = await registry.resolveViewportOffset(
+        iframeTarget.cdpSessionId,
+        resolvedFrameId,
+      );
 
       if (resolvedOffset.found) {
         oopifOffsetBySession.set(iframeTarget.cdpSessionId, {
@@ -2287,21 +2374,35 @@ export class BrowserActionDriver {
         oopifSessions.push({
           cdpSessionId: iframeTarget.cdpSessionId,
           frameId: resolvedFrameId,
+          ...(iframeTarget.parentCdpSessionId !== undefined
+            ? { parentCdpSessionId: iframeTarget.parentCdpSessionId }
+            : {}),
           offsetX: resolvedOffset.offsetX,
           offsetY: resolvedOffset.offsetY,
         });
       } else {
-        // Leave offsetX/offsetY undefined so SessionRedactorGuard can still fall back to record.frameId.
+        // Leave offsetX/offsetY undefined so SessionRedactorGuard can still fall back to record.frameId,
+        // and mark both IDs unverified so assertCoordinateClickNotTainted fails closed.
         unverifiedFrameIds.add(resolvedFrameId);
         unverifiedFrameIds.add(iframeTarget.targetId);
+        unverifiedSessionByFrameId.set(resolvedFrameId, iframeTarget.cdpSessionId);
+        unverifiedSessionByFrameId.set(iframeTarget.targetId, iframeTarget.cdpSessionId);
         oopifSessions.push({
           cdpSessionId: iframeTarget.cdpSessionId,
           frameId: resolvedFrameId,
+          ...(iframeTarget.parentCdpSessionId !== undefined
+            ? { parentCdpSessionId: iframeTarget.parentCdpSessionId }
+            : {}),
         });
       }
     }
 
-    return { oopifSessions, oopifOffsetBySession, unverifiedFrameIds };
+    return {
+      oopifSessions,
+      oopifOffsetBySession,
+      unverifiedFrameIds,
+      unverifiedSessionByFrameId,
+    };
   }
 
   private async assertCoordinateClickNotTainted(
@@ -2309,9 +2410,9 @@ export class BrowserActionDriver {
     y: number,
     signal: AbortSignal,
   ): Promise<void> {
-    // 1. Run getRedactionRects FIRST (including verified OOPIF frameId offsets) so any
-    //    dynamically discovered replacement nodes (e.g. "Show Password" v-if inputs) are
-    //    registered in taintedNodeIds before DOM.getNodeForLocation hit-testing below.
+    // 1. Ensure nested OOPIF auto-attach has settled and run getRedactionRects FIRST
+    //    (including verified cumulative OOPIF offsets) so dynamically discovered replacement
+    //    nodes are registered in taintedNodeIds before DOM.getNodeForLocation hit-testing below.
     let redactionRects: Array<{
       x: number;
       y: number;
@@ -2320,9 +2421,13 @@ export class BrowserActionDriver {
       frameId?: string;
     }>;
     let unverifiedFrameIds: Set<string>;
+    let unverifiedSessionByFrameId: Map<string, string>;
+    const registry = this.snapshotEngine.getOopifRegistry();
     try {
+      await this.snapshotEngine.ensureIframeAutoAttach();
       const built = await this.buildOopifRedactionSessions();
       unverifiedFrameIds = built.unverifiedFrameIds;
+      unverifiedSessionByFrameId = built.unverifiedSessionByFrameId;
       redactionRects =
         built.oopifSessions.length > 0
           ? await (this.redactor as RedactorGuardWithOopif).getRedactionRects(
@@ -2354,8 +2459,11 @@ export class BrowserActionDriver {
         );
       }
       if (rect.frameId && unverifiedFrameIds.has(rect.frameId)) {
-        // Fail closed when an OOPIF redaction rect exists whose top-level iframe owner offset could not be verified.
-        const verified = await resolveFrameOwnerOffsetOnce(this.cdp, rect.frameId);
+        // Fail closed when an OOPIF redaction rect exists whose cumulative ancestor offset could not be verified.
+        const matchingSessionId = unverifiedSessionByFrameId.get(rect.frameId);
+        const verified = matchingSessionId
+          ? await registry.resolveViewportOffset(matchingSessionId, rect.frameId)
+          : await resolveFrameOwnerOffsetOnce(this.cdp, rect.frameId);
         if (!verified.found) {
           throw new BrowserEngineError(
             'SECRET_TAINTED_BLOCKED',
@@ -2368,13 +2476,32 @@ export class BrowserActionDriver {
 
     assertNotAborted(signal);
 
-    // 2. Hit-test top-level DOM node AFTER dynamic taint discovery in getRedactionRects.
+    // 2. Defense-in-depth DOM.getNodeForLocation check in document coordinates (with pageX/pageY).
     try {
-      const hit = await this.cdp.send<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
-        x: Math.round(x),
-        y: Math.round(y),
-        includeUserAgentShadowDOM: false,
-      });
+      let targetSessionId: string | undefined;
+      let localX = x;
+      let localY = y;
+      if (registry.hasAttachedTargets()) {
+        const viewport =
+          (await this.resolveCurrentViewport()) ?? {
+            width: Math.max(1280, Math.ceil(x) + 1),
+            height: Math.max(800, Math.ceil(y) + 1),
+          };
+        const hit = await registry.hitTestPoint(x, y, viewport, { fresh: true });
+        targetSessionId = hit.cdpSessionId;
+        localX = hit.localX;
+        localY = hit.localY;
+      }
+      const { pageX, pageY } = await readSessionScrollOffset(this.cdp, targetSessionId);
+      const hit = await queryNodeForLocationSafe(
+        this.cdp,
+        {
+          x: Math.round(localX + pageX),
+          y: Math.round(localY + pageY),
+          includeUserAgentShadowDOM: false,
+        },
+        targetSessionId,
+      );
       if (typeof hit?.backendNodeId === 'number' && hit.backendNodeId > 0) {
         this.assertGuardedAction({
           kind: 'click',

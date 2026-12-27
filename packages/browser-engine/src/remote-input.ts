@@ -2,6 +2,7 @@ import {
   INPUT_MODIFIER_ALT,
   INPUT_MODIFIER_CTRL,
   INPUT_MODIFIER_META,
+  INPUT_MODIFIER_SHIFT,
   type CdpSessionTransport,
   type RedactorGuard,
   type RemoteKeyEvent,
@@ -12,6 +13,19 @@ import {
   type Viewport,
 } from '@fish/protocol';
 import { isPasswordAXNode, type CdpAXNode } from './aria-snapshot.js';
+import {
+  dispatchOopifDeleteKey,
+  dispatchOopifEnterKey,
+  dispatchSingleKeyCdp,
+  dispatchTextCdp,
+  resolveEditableNodeInSession,
+} from './oopif-input.js';
+import {
+  queryNodeForLocationSafe,
+  readSessionScrollOffset,
+  type OopifHitTestResult,
+  type OopifTargetRegistry,
+} from './oopif-registry.js';
 
 const FISH_MASKED_ATTR = 'data-fish-masked';
 const BLOCKED_HEADLESS_SHORTCUT_KEYS = new Set(['s', 'p', 'o']);
@@ -21,6 +35,7 @@ export interface RemoteInputDispatcherOptions {
   cdp: CdpSessionTransport;
   redactor: RedactorGuard;
   cdpSessionId?: string;
+  oopifRegistry?: OopifTargetRegistry;
 }
 
 export type RemoteMouseInput = Omit<RemoteMouseEvent, 'kind'> & { kind?: 'mouse' };
@@ -59,12 +74,23 @@ interface HeldKeyRecord {
   location?: number;
   isKeypad?: boolean;
   modifiers: number;
+  cdpSessionId?: string;
+  omitVirtualKeyCode?: boolean;
 }
 
 interface HeldMouseRecord {
   button: RemoteMouseButton;
   x: number;
   y: number;
+  cdpSessionId?: string;
+}
+
+interface PointerCaptureState {
+  cdpSessionId?: string;
+  originX: number;
+  originY: number;
+  scaleX: number;
+  scaleY: number;
 }
 
 interface CdpDomNode {
@@ -312,23 +338,35 @@ export function isBlockedHeadlessShortcut(
  *
  * Security & fidelity invariants:
  * - Strictly clamps mouse coordinates to `[0, viewport.width]` x `[0, viewport.height]`.
+ * - Routes mouse/drag/wheel/keyboard/paste events cleanly into nested cross-origin OOPIFs
+ *   via `OopifTargetRegistry`, with OSR-safe editable focus (`DOM.focus`) and per-codepoint
+ *   `type: 'char'` text dispatch.
  * - Bridges native `<select>` elements on `mousePressed`: suppresses forwarding the press
  *   AND paired `mouseReleased` to Chromium, focuses via `DOM.focus`, and returns safe
- *   option metadata so the dashboard can render a local HTML popover.
+ *   option metadata mapped back to root viewport coordinates so the dashboard can render
+ *   a local HTML popover.
  * - Blocks headless OS-dialog shortcuts (`Ctrl/Meta + S/P/O`).
  * - Suppresses `text` on `Input.dispatchKeyEvent` when Ctrl/Alt/Meta modifiers are set.
  * - Automatically taints the session (`redactor.markTainted()`) when human types (`keyDown`)
  *   or pastes (`dispatchInsertText`) into `<input type="password">` or `[data-fish-masked="1"]`.
  * - Never logs raw text passed to `dispatchInsertText`.
- * - Tracks all pressed keys & mouse buttons for clean `releaseAllHeld()` on blur/teardown.
+ * - Tracks all pressed keys & mouse buttons (per `cdpSessionId`) for clean `releaseAllHeld()`
+ *   on blur/teardown/OOPIF detach.
  */
 export class RemoteInputDispatcher {
   private readonly cdp: CdpSessionTransport;
   private readonly redactor: RedactorGuard;
   private readonly cdpSessionId?: string;
+  private readonly oopifRegistry?: OopifTargetRegistry;
+  private readonly unsubscribeDetach?: () => void;
 
-  private suppressedSelectMouseUp = false;
+  private pointerCapture: PointerCaptureState | null = null;
+  private focusedCdpSessionId: string | undefined = undefined;
+  private focusedBackendNodeId: number | null = null;
+  private focusedFrameId: string | undefined = undefined;
+  private suppressedMouseUpButton: RemoteMouseButton | null = null;
   private activeSelectBackendNodeId: number | null = null;
+  private activeSelectCdpSessionId: string | undefined = undefined;
   private readonly heldKeys = new Map<string, HeldKeyRecord>();
   private readonly heldMouseButtons = new Map<RemoteMouseButton, HeldMouseRecord>();
 
@@ -338,6 +376,29 @@ export class RemoteInputDispatcher {
     if (options.cdpSessionId !== undefined) {
       this.cdpSessionId = options.cdpSessionId;
     }
+    if (options.oopifRegistry !== undefined) {
+      this.oopifRegistry = options.oopifRegistry;
+      this.unsubscribeDetach = this.oopifRegistry.onDetach((detachedIds) => {
+        this.handleSessionsDetached(detachedIds);
+      });
+    }
+  }
+
+  public dispose(): void {
+    this.unsubscribeDetach?.();
+    this.resetNavigationState();
+  }
+
+  public resetNavigationState(): void {
+    this.pointerCapture = null;
+    this.focusedCdpSessionId = undefined;
+    this.focusedBackendNodeId = null;
+    this.focusedFrameId = undefined;
+    this.suppressedMouseUpButton = null;
+    this.activeSelectBackendNodeId = null;
+    this.activeSelectCdpSessionId = undefined;
+    this.heldKeys.clear();
+    this.heldMouseButtons.clear();
   }
 
   public getHeldKeyCount(): number {
@@ -349,7 +410,7 @@ export class RemoteInputDispatcher {
   }
 
   public isSelectMouseUpSuppressed(): boolean {
-    return this.suppressedSelectMouseUp;
+    return this.suppressedMouseUpButton !== null && this.activeSelectBackendNodeId !== null;
   }
 
   public getActiveSelectBackendNodeId(): number | null {
@@ -358,7 +419,8 @@ export class RemoteInputDispatcher {
 
   /**
    * Dispatches a remote mouse event (`mousePressed`, `mouseReleased`, `mouseMoved`, `mouseWheel`)
-   * with strict viewport coordinate clamping and native `<select>` popover bridging.
+   * with strict viewport coordinate clamping, nested OOPIF routing, pointer capture,
+   * native `<select>` popover bridging, and OSR-safe OOPIF editable focusing.
    */
   public async dispatchMouse(
     event: RemoteMouseInput,
@@ -367,57 +429,184 @@ export class RemoteInputDispatcher {
     const x = clampCoord(event.x, viewport.width);
     const y = clampCoord(event.y, viewport.height);
     const modifiers = event.modifiers ?? 0;
-    const button: RemoteMouseButton = event.button ?? (event.action === 'mouseMoved' || event.action === 'mouseWheel' ? 'none' : 'left');
+    const button: RemoteMouseButton =
+      event.button ??
+      (event.action === 'mouseMoved' || event.action === 'mouseWheel' ? 'none' : 'left');
+
+    let dispatchSessionId: string | undefined = this.cdpSessionId;
+    let dispatchX = x;
+    let dispatchY = y;
+    let effectiveButton: RemoteMouseButton = button;
+    let effectiveButtons: number | undefined = event.buttons;
 
     if (event.action === 'mousePressed') {
-      // Check for enabled native <select> on primary button press.
-      if (button === 'left') {
-        const selectOpened = await this.tryOpenNativeSelect(x, y);
-        if (selectOpened) {
-          this.suppressedSelectMouseUp = true;
-          this.activeSelectBackendNodeId = selectOpened.backendNodeId;
-          return {
-            dispatched: false,
-            suppressed: true,
-            selectOpened,
+      if (this.suppressedMouseUpButton !== null && button === this.suppressedMouseUpButton) {
+        this.suppressedMouseUpButton = null;
+      }
+
+      if (this.pointerCapture !== null && this.heldMouseButtons.size > 0) {
+        // Multi-button capture rule: preserve active pointerCapture while another button is held.
+        const mapped = this.mapViaCapture(this.pointerCapture, x, y);
+        dispatchSessionId = this.pointerCapture.cdpSessionId;
+        dispatchX = mapped.localX;
+        dispatchY = mapped.localY;
+      } else {
+        const target = await this.resolveMouseTarget(x, y, viewport, true);
+        dispatchSessionId = target.cdpSessionId;
+        dispatchX = target.localX;
+        dispatchY = target.localY;
+
+        this.focusedCdpSessionId = target.cdpSessionId;
+        this.focusedBackendNodeId = null;
+        this.focusedFrameId = undefined;
+
+        if (button === 'left' && this.heldMouseButtons.size === 0) {
+          const located = await this.queryNodeAtTargetPoint(target);
+
+          const selectOpened = located
+            ? await this.tryOpenNativeSelect(located, target)
+            : null;
+          if (selectOpened) {
+            this.suppressedMouseUpButton = 'left';
+            this.activeSelectBackendNodeId = selectOpened.backendNodeId;
+            this.activeSelectCdpSessionId = target.cdpSessionId;
+            return {
+              dispatched: false,
+              suppressed: true,
+              selectOpened,
+            };
+          }
+
+          // Clear any previous <select> tracking BEFORE editable OOPIF early return.
+          this.activeSelectBackendNodeId = null;
+          this.activeSelectCdpSessionId = undefined;
+
+          if (
+            target.cdpSessionId !== undefined &&
+            typeof located?.backendNodeId === 'number' &&
+            located.backendNodeId > 0
+          ) {
+            const editable = await resolveEditableNodeInSession(
+              this.cdp,
+              located.backendNodeId,
+              target.cdpSessionId,
+            );
+            if (editable.editable) {
+              try {
+                await this.cdp.send(
+                  'DOM.focus',
+                  { backendNodeId: editable.focusBackendNodeId },
+                  target.cdpSessionId,
+                );
+                this.focusedCdpSessionId = target.cdpSessionId;
+                this.focusedBackendNodeId = editable.focusBackendNodeId;
+                this.focusedFrameId = located.frameId;
+                this.suppressedMouseUpButton = 'left';
+                return { dispatched: true };
+              } catch {
+                // Node may have detached between hit-test and DOM.focus; fall through gracefully.
+              }
+            }
+          }
+        } else {
+          this.activeSelectBackendNodeId = null;
+          this.activeSelectCdpSessionId = undefined;
+        }
+
+        if (button !== 'none') {
+          this.pointerCapture = {
+            ...(target.cdpSessionId !== undefined
+              ? { cdpSessionId: target.cdpSessionId }
+              : {}),
+            originX: target.originX,
+            originY: target.originY,
+            scaleX: target.scaleX,
+            scaleY: target.scaleY,
           };
         }
       }
-      this.suppressedSelectMouseUp = false;
-      this.activeSelectBackendNodeId = null;
 
       if (button !== 'none') {
-        this.heldMouseButtons.set(button, { button, x, y });
+        this.heldMouseButtons.set(button, {
+          button,
+          x: dispatchX,
+          y: dispatchY,
+          ...(dispatchSessionId !== undefined ? { cdpSessionId: dispatchSessionId } : {}),
+        });
       }
     } else if (event.action === 'mouseReleased') {
-      if (this.suppressedSelectMouseUp) {
-        this.suppressedSelectMouseUp = false;
+      if (this.suppressedMouseUpButton !== null && button === this.suppressedMouseUpButton) {
+        this.suppressedMouseUpButton = null;
         return {
           dispatched: false,
           suppressed: true,
         };
       }
+
+      if (this.pointerCapture !== null) {
+        const mapped = this.mapViaCapture(this.pointerCapture, x, y);
+        dispatchSessionId = this.pointerCapture.cdpSessionId;
+        dispatchX = mapped.localX;
+        dispatchY = mapped.localY;
+      } else {
+        const target = await this.resolveMouseTarget(x, y, viewport, true);
+        dispatchSessionId = target.cdpSessionId;
+        dispatchX = target.localX;
+        dispatchY = target.localY;
+      }
+
       if (button !== 'none') {
         this.heldMouseButtons.delete(button);
       }
+      if (this.heldMouseButtons.size === 0) {
+        this.pointerCapture = null;
+      }
     } else if (event.action === 'mouseMoved') {
-      // Keep last known coordinates up to date for any held buttons (e.g. during drags).
-      for (const held of this.heldMouseButtons.values()) {
-        held.x = x;
-        held.y = y;
+      if (this.suppressedMouseUpButton !== null && this.heldMouseButtons.size === 0) {
+        // Prevent orphan drag moves with buttons: 1 when the paired mousePressed was suppressed.
+        effectiveButton = 'none';
+        effectiveButtons = 0;
+      }
+
+      if (this.pointerCapture !== null) {
+        const mapped = this.mapViaCapture(this.pointerCapture, x, y);
+        dispatchSessionId = this.pointerCapture.cdpSessionId;
+        dispatchX = mapped.localX;
+        dispatchY = mapped.localY;
+        for (const held of this.heldMouseButtons.values()) {
+          held.x = dispatchX;
+          held.y = dispatchY;
+        }
+      } else {
+        const target = await this.resolveMouseTarget(x, y, viewport, false);
+        dispatchSessionId = target.cdpSessionId;
+        dispatchX = target.localX;
+        dispatchY = target.localY;
+      }
+    } else if (event.action === 'mouseWheel') {
+      if (this.pointerCapture !== null) {
+        const mapped = this.mapViaCapture(this.pointerCapture, x, y);
+        dispatchSessionId = this.pointerCapture.cdpSessionId;
+        dispatchX = mapped.localX;
+        dispatchY = mapped.localY;
+      } else {
+        const target = await this.resolveMouseTarget(x, y, viewport, true);
+        dispatchSessionId = target.cdpSessionId;
+        dispatchX = target.localX;
+        dispatchY = target.localY;
       }
     }
 
     const params: Record<string, unknown> = {
       type: event.action,
-      x,
-      y,
-      button,
+      x: dispatchX,
+      y: dispatchY,
+      button: effectiveButton,
       modifiers,
     };
 
-    if (event.buttons !== undefined) {
-      params['buttons'] = event.buttons;
+    if (effectiveButtons !== undefined) {
+      params['buttons'] = effectiveButtons;
     }
     if (event.clickCount !== undefined) {
       params['clickCount'] = event.clickCount;
@@ -427,13 +616,18 @@ export class RemoteInputDispatcher {
       params['deltaY'] = Number.isFinite(event.deltaY) ? event.deltaY : 0;
     }
 
-    await this.cdp.send('Input.dispatchMouseEvent', params, this.cdpSessionId);
+    await this.cdp.send('Input.dispatchMouseEvent', params, dispatchSessionId);
+    if (event.action === 'mouseWheel') {
+      this.oopifRegistry?.invalidateGeometryCache();
+    }
     return { dispatched: true };
   }
 
   /**
    * Applies selected option value(s) to an open `<select>` element identified by `backendNodeId`
    * and dispatches bubbling `input` and `change` events.
+   *
+   * Security invariant: NEVER executes `Runtime.callFunctionOn` when `redactor.isSessionTainted()`.
    */
   public async chooseSelectValues(
     backendNodeId: number,
@@ -443,17 +637,35 @@ export class RemoteInputDispatcher {
       return false;
     }
 
+    const targetSessionId = this.activeSelectCdpSessionId ?? this.cdpSessionId;
+
     try {
-      await this.cdp.send('DOM.focus', { backendNodeId }, this.cdpSessionId);
+      await this.cdp.send('DOM.focus', { backendNodeId }, targetSessionId);
     } catch {
       // Element may already be focused or detached.
+    }
+
+    if (this.redactor.isSessionTainted()) {
+      this.activeSelectBackendNodeId = null;
+      this.activeSelectCdpSessionId = undefined;
+      const firstValue = values[0];
+      if (typeof firstValue !== 'string' || firstValue.length === 0) {
+        return false;
+      }
+      try {
+        await dispatchTextCdp(this.cdp, firstValue, targetSessionId);
+        await dispatchSingleKeyCdp(this.cdp, this.redactor, 'Enter', [], targetSessionId);
+        return true;
+      } catch {
+        return false;
+      }
     }
 
     try {
       const resolved = await this.cdp.send<CdpResolveNodeResult>(
         'DOM.resolveNode',
         { backendNodeId },
-        this.cdpSessionId,
+        targetSessionId,
       );
       const objectId = resolved?.object?.objectId;
       if (!objectId) {
@@ -492,10 +704,11 @@ export class RemoteInputDispatcher {
           arguments: [{ value: [...values] }],
           returnByValue: true,
         },
-        this.cdpSessionId,
+        targetSessionId,
       );
 
       this.activeSelectBackendNodeId = null;
+      this.activeSelectCdpSessionId = undefined;
       if (callResp?.exceptionDetails) {
         return false;
       }
@@ -508,8 +721,9 @@ export class RemoteInputDispatcher {
   /**
    * Dispatches a remote keyboard event (`keyDown` / `keyUp`) over CDP.
    * Blocks headless OS dialog shortcuts (`Ctrl/Meta + S/P/O`), suppresses `text` when
-   * Ctrl/Alt/Meta modifiers are set, tracks held keys, and taints the session if typing
-   * into `<input type="password">` or `[data-fish-masked="1"]`.
+   * Ctrl/Alt/Meta modifiers are set, routes to the active OOPIF safely without crashing OSR,
+   * tracks held keys per `cdpSessionId`, and taints the session if typing into
+   * `<input type="password">` or `[data-fish-masked="1"]`.
    */
   public async dispatchKey(event: RemoteKeyInput): Promise<DispatchKeyResult> {
     const modifiers = event.modifiers ?? 0;
@@ -522,12 +736,19 @@ export class RemoteInputDispatcher {
       };
     }
 
+    const activeSessionId = this.cdpSessionId ?? this.focusedCdpSessionId;
     const keyId = event.code || event.key;
     const hasCommandModifier =
       (modifiers & (INPUT_MODIFIER_ALT | INPUT_MODIFIER_CTRL | INPUT_MODIFIER_META)) !== 0;
+    const hasShift = (modifiers & INPUT_MODIFIER_SHIFT) !== 0;
 
     if (event.action === 'keyDown') {
-      const tainted = await this.checkAndTaintActiveSensitiveField();
+      if (event.key === 'Tab') {
+        this.focusedBackendNodeId = null;
+        this.focusedFrameId = undefined;
+      }
+
+      const tainted = await this.checkAndTaintActiveSensitiveField(activeSessionId);
 
       const effectiveText = hasCommandModifier
         ? undefined
@@ -535,60 +756,187 @@ export class RemoteInputDispatcher {
           ? event.text
           : event.key === 'Enter'
             ? '\r'
-            : event.key.length === 1
-              ? event.key
-              : undefined;
+            : event.key === 'Space'
+              ? ' '
+              : Array.from(event.key).length === 1
+                ? event.key
+                : undefined;
 
-      const params: Record<string, unknown> = {
-        type: effectiveText !== undefined ? 'keyDown' : 'rawKeyDown',
+      if (activeSessionId === undefined) {
+        const params: Record<string, unknown> = {
+          type: effectiveText !== undefined ? 'keyDown' : 'rawKeyDown',
+          key: event.key,
+          code: event.code,
+          modifiers,
+        };
+
+        if (event.windowsVirtualKeyCode !== undefined) {
+          params['windowsVirtualKeyCode'] = event.windowsVirtualKeyCode;
+          params['nativeVirtualKeyCode'] = event.windowsVirtualKeyCode;
+        }
+        if (event.location !== undefined) {
+          params['location'] = event.location;
+        }
+        if (event.isKeypad !== undefined) {
+          params['isKeypad'] = event.isKeypad;
+        }
+        if (event.autoRepeat !== undefined) {
+          params['autoRepeat'] = event.autoRepeat;
+        }
+        if (effectiveText !== undefined) {
+          params['text'] = effectiveText;
+          params['unmodifiedText'] = effectiveText;
+        }
+
+        const held: HeldKeyRecord = {
+          key: event.key,
+          code: event.code,
+          modifiers,
+          cdpSessionId: undefined,
+          ...(event.windowsVirtualKeyCode !== undefined
+            ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode }
+            : {}),
+          ...(event.location !== undefined ? { location: event.location } : {}),
+          ...(event.isKeypad !== undefined ? { isKeypad: event.isKeypad } : {}),
+        };
+        this.heldKeys.set(keyId, held);
+
+        await this.cdp.send('Input.dispatchKeyEvent', params, undefined);
+        return { dispatched: true, tainted };
+      }
+
+      // OOPIF OSR-safe path
+      if (effectiveText !== undefined && event.key !== 'Enter') {
+        await dispatchTextCdp(this.cdp, effectiveText, activeSessionId);
+        return { dispatched: true, tainted };
+      }
+
+      // On Electron 35.7.5 Windows OSR, sending `rawKeyDown` or `char` to an OOPIF after
+      // mouse interactions can trigger a child-frame IME crash (`0xC0000005`). Prefer an
+      // isolated V8 world (`Page.createIsolatedWorld`) for Backspace/Delete and Enter.
+      if (
+        (event.key === 'Backspace' || event.key === 'Delete') &&
+        !hasCommandModifier &&
+        !hasShift
+      ) {
+        const delRes = await dispatchOopifDeleteKey(
+          this.cdp,
+          event.key,
+          event.code || event.key,
+          activeSessionId,
+        );
+        if (delRes.available) {
+          return { dispatched: true, tainted };
+        }
+        if (!this.redactor.isSessionTainted()) {
+          const execCmd = event.key === 'Backspace' ? 'delete' : 'forwardDelete';
+          const keyLiteral = JSON.stringify(event.key);
+          const codeLiteral = JSON.stringify(event.code || event.key);
+          try {
+            await this.cdp.send(
+              'Runtime.evaluate',
+              {
+                expression: `(() => {
+                  const el = document.activeElement || document.body;
+                  if (!el) return false;
+                  const kd = new KeyboardEvent('keydown', { key: ${keyLiteral}, code: ${codeLiteral}, bubbles: true, cancelable: true });
+                  const notPrevented = el.dispatchEvent(kd);
+                  if (notPrevented) {
+                    document.execCommand('${execCmd}');
+                  }
+                  el.dispatchEvent(new KeyboardEvent('keyup', { key: ${keyLiteral}, code: ${codeLiteral}, bubbles: true }));
+                  return true;
+                })()`,
+                returnByValue: true,
+              },
+              activeSessionId,
+            );
+            return { dispatched: true, tainted };
+          } catch {
+            // Fall through to pure-CDP safe sequence when Runtime.evaluate is unavailable.
+          }
+        }
+      }
+
+      if (event.key === 'Enter' && !hasCommandModifier) {
+        const enterRes = await dispatchOopifEnterKey(
+          this.cdp,
+          false,
+          activeSessionId,
+        );
+        if (enterRes.available) {
+          return { dispatched: true, tainted };
+        }
+      }
+
+      const rawParams: Record<string, unknown> = {
+        type: 'rawKeyDown',
         key: event.key,
         code: event.code,
         modifiers,
       };
-
-      if (event.windowsVirtualKeyCode !== undefined) {
-        params['windowsVirtualKeyCode'] = event.windowsVirtualKeyCode;
-        params['nativeVirtualKeyCode'] = event.windowsVirtualKeyCode;
-      }
       if (event.location !== undefined) {
-        params['location'] = event.location;
+        rawParams['location'] = event.location;
       }
       if (event.isKeypad !== undefined) {
-        params['isKeypad'] = event.isKeypad;
+        rawParams['isKeypad'] = event.isKeypad;
       }
       if (event.autoRepeat !== undefined) {
-        params['autoRepeat'] = event.autoRepeat;
-      }
-      if (effectiveText !== undefined) {
-        params['text'] = effectiveText;
-        params['unmodifiedText'] = effectiveText;
+        rawParams['autoRepeat'] = event.autoRepeat;
       }
 
       const held: HeldKeyRecord = {
         key: event.key,
         code: event.code,
         modifiers,
-        ...(event.windowsVirtualKeyCode !== undefined
-          ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode }
-          : {}),
+        cdpSessionId: activeSessionId,
+        omitVirtualKeyCode: true,
         ...(event.location !== undefined ? { location: event.location } : {}),
         ...(event.isKeypad !== undefined ? { isKeypad: event.isKeypad } : {}),
       };
       this.heldKeys.set(keyId, held);
 
-      await this.cdp.send('Input.dispatchKeyEvent', params, this.cdpSessionId);
+      await this.cdp.send('Input.dispatchKeyEvent', rawParams, activeSessionId);
+
+      if (event.key === 'Enter' && !hasCommandModifier) {
+        await this.cdp.send(
+          'Input.dispatchKeyEvent',
+          { type: 'char', text: '\r' },
+          activeSessionId,
+        );
+      }
+
       return { dispatched: true, tainted };
     }
 
     // keyUp
+    const held = this.heldKeys.get(keyId);
     this.heldKeys.delete(keyId);
+    // Preserve exact session recorded at keyDown (including `undefined` for root!).
+    const targetSessionId = held !== undefined ? held.cdpSessionId : activeSessionId;
+
+    const isOopifSynthesizedNoOp =
+      held === undefined &&
+      targetSessionId !== undefined &&
+      !hasCommandModifier &&
+      (event.key === 'Backspace' ||
+        event.key === 'Delete' ||
+        event.key === 'Enter' ||
+        event.key === 'Space' ||
+        (event.text !== undefined && event.text.length > 0) ||
+        Array.from(event.key).length === 1);
+    if (isOopifSynthesizedNoOp) {
+      return { dispatched: false };
+    }
+
+    const omitVkey = held?.omitVirtualKeyCode === true || targetSessionId !== undefined;
     const params: Record<string, unknown> = {
       type: 'keyUp',
       key: event.key,
       code: event.code,
       modifiers,
     };
-    if (event.windowsVirtualKeyCode !== undefined) {
+    if (!omitVkey && event.windowsVirtualKeyCode !== undefined) {
       params['windowsVirtualKeyCode'] = event.windowsVirtualKeyCode;
       params['nativeVirtualKeyCode'] = event.windowsVirtualKeyCode;
     }
@@ -599,41 +947,54 @@ export class RemoteInputDispatcher {
       params['isKeypad'] = event.isKeypad;
     }
 
-    await this.cdp.send('Input.dispatchKeyEvent', params, this.cdpSessionId);
+    await this.cdp.send('Input.dispatchKeyEvent', params, targetSessionId);
     return { dispatched: true };
   }
 
   /**
-   * Sends `Input.insertText` for remote paste / IME composition without logging `text`,
-   * tainting the session if the active focused element is `<input type="password">` or `[data-fish-masked="1"]`.
+   * Inserts remote paste / IME composition text without logging `text`,
+   * tainting the session if the active focused element is `<input type="password">`
+   * or `[data-fish-masked="1"]`, using OSR-safe per-codepoint `char` dispatch on OOPIFs.
    */
   public async dispatchInsertText(text: string): Promise<DispatchInsertTextResult> {
     if (text.length === 0) {
       return { dispatched: false, tainted: this.redactor.isSessionTainted() };
     }
 
-    const tainted = await this.checkAndTaintActiveSensitiveField();
-    await this.cdp.send('Input.insertText', { text }, this.cdpSessionId);
+    const activeSessionId = this.cdpSessionId ?? this.focusedCdpSessionId;
+    const tainted = await this.checkAndTaintActiveSensitiveField(activeSessionId);
+    await dispatchTextCdp(this.cdp, text, activeSessionId);
     return { dispatched: true, tainted };
   }
 
   /**
-   * Releases all currently held keys and mouse buttons on blur or takeover teardown.
+   * Releases all currently held keys and mouse buttons on their recorded `cdpSessionId`
+   * (skipping detached OOPIF sessions) on blur or takeover teardown.
    */
   public async releaseAllHeld(): Promise<void> {
-    this.suppressedSelectMouseUp = false;
+    this.suppressedMouseUpButton = null;
     this.activeSelectBackendNodeId = null;
+    this.activeSelectCdpSessionId = undefined;
+    this.pointerCapture = null;
 
     const keysToRelease = Array.from(this.heldKeys.values());
     this.heldKeys.clear();
     for (const key of keysToRelease) {
+      if (
+        key.cdpSessionId !== undefined &&
+        this.oopifRegistry &&
+        !this.oopifRegistry.isSessionAttached(key.cdpSessionId)
+      ) {
+        continue;
+      }
+      const omitVkey = key.omitVirtualKeyCode === true || key.cdpSessionId !== undefined;
       const params: Record<string, unknown> = {
         type: 'keyUp',
         key: key.key,
         code: key.code,
         modifiers: 0,
       };
-      if (key.windowsVirtualKeyCode !== undefined) {
+      if (!omitVkey && key.windowsVirtualKeyCode !== undefined) {
         params['windowsVirtualKeyCode'] = key.windowsVirtualKeyCode;
         params['nativeVirtualKeyCode'] = key.windowsVirtualKeyCode;
       }
@@ -644,7 +1005,7 @@ export class RemoteInputDispatcher {
         params['isKeypad'] = key.isKeypad;
       }
       try {
-        await this.cdp.send('Input.dispatchKeyEvent', params, this.cdpSessionId);
+        await this.cdp.send('Input.dispatchKeyEvent', params, key.cdpSessionId);
       } catch {
         // Best-effort teardown so remaining held inputs are still released.
       }
@@ -653,6 +1014,13 @@ export class RemoteInputDispatcher {
     const buttonsToRelease = Array.from(this.heldMouseButtons.values());
     this.heldMouseButtons.clear();
     for (const held of buttonsToRelease) {
+      if (
+        held.cdpSessionId !== undefined &&
+        this.oopifRegistry &&
+        !this.oopifRegistry.isSessionAttached(held.cdpSessionId)
+      ) {
+        continue;
+      }
       try {
         await this.cdp.send(
           'Input.dispatchMouseEvent',
@@ -664,7 +1032,7 @@ export class RemoteInputDispatcher {
             buttons: 0,
             clickCount: 1,
           },
-          this.cdpSessionId,
+          held.cdpSessionId,
         );
       } catch {
         // Best-effort teardown.
@@ -672,24 +1040,129 @@ export class RemoteInputDispatcher {
     }
   }
 
-  private async tryOpenNativeSelect(x: number, y: number): Promise<OpenedSelectInfo | null> {
-    let located: CdpNodeForLocationResult | undefined;
-    try {
-      located = await this.cdp.send<CdpNodeForLocationResult>(
-        'DOM.getNodeForLocation',
-        {
-          x: Math.round(x),
-          y: Math.round(y),
-          includeUserAgentShadowDOM: false,
-        },
-        this.cdpSessionId,
-      );
-    } catch {
-      return null;
+  private handleSessionsDetached(detachedIds: ReadonlySet<string>): void {
+    if (
+      this.pointerCapture?.cdpSessionId !== undefined &&
+      detachedIds.has(this.pointerCapture.cdpSessionId)
+    ) {
+      this.pointerCapture = null;
     }
 
-    const hitBackendId = located?.backendNodeId;
-    const hitNodeId = located?.nodeId;
+    for (const [button, held] of this.heldMouseButtons.entries()) {
+      if (held.cdpSessionId !== undefined && detachedIds.has(held.cdpSessionId)) {
+        this.heldMouseButtons.delete(button);
+      }
+    }
+
+    for (const [keyId, held] of this.heldKeys.entries()) {
+      if (held.cdpSessionId !== undefined && detachedIds.has(held.cdpSessionId)) {
+        this.heldKeys.delete(keyId);
+      }
+    }
+
+    if (
+      this.focusedCdpSessionId !== undefined &&
+      detachedIds.has(this.focusedCdpSessionId)
+    ) {
+      this.focusedCdpSessionId = undefined;
+      this.focusedBackendNodeId = null;
+      this.focusedFrameId = undefined;
+      this.suppressedMouseUpButton = null;
+    }
+
+    if (
+      this.activeSelectCdpSessionId !== undefined &&
+      detachedIds.has(this.activeSelectCdpSessionId)
+    ) {
+      this.activeSelectBackendNodeId = null;
+      this.activeSelectCdpSessionId = undefined;
+      this.suppressedMouseUpButton = null;
+    }
+  }
+
+  private async resolveMouseTarget(
+    x: number,
+    y: number,
+    viewport: Viewport,
+    fresh: boolean,
+  ): Promise<OopifHitTestResult> {
+    if (this.cdpSessionId !== undefined) {
+      return {
+        cdpSessionId: this.cdpSessionId,
+        localX: x,
+        localY: y,
+        originX: 0,
+        originY: 0,
+        scaleX: 1,
+        scaleY: 1,
+        frameWidth: viewport.width,
+        frameHeight: viewport.height,
+      };
+    }
+    if (this.oopifRegistry) {
+      return this.oopifRegistry.hitTestPoint(x, y, viewport, { fresh });
+    }
+    return {
+      cdpSessionId: undefined,
+      localX: x,
+      localY: y,
+      originX: 0,
+      originY: 0,
+      scaleX: 1,
+      scaleY: 1,
+      frameWidth: viewport.width,
+      frameHeight: viewport.height,
+    };
+  }
+
+  private mapViaCapture(
+    capture: PointerCaptureState,
+    x: number,
+    y: number,
+  ): { localX: number; localY: number } {
+    return {
+      localX: (x - capture.originX) / capture.scaleX,
+      localY: (y - capture.originY) / capture.scaleY,
+    };
+  }
+
+  private async queryNodeAtTargetPoint(
+    target: OopifHitTestResult,
+  ): Promise<CdpNodeForLocationResult | null> {
+    const { pageX, pageY } = await readSessionScrollOffset(this.cdp, target.cdpSessionId);
+    const maxX = Math.max(0, Math.floor(target.frameWidth) - 1);
+    const maxY = Math.max(0, Math.floor(target.frameHeight) - 1);
+    const clampedLocalX = Math.min(maxX, Math.max(0, Math.round(target.localX)));
+    const clampedLocalY = Math.min(maxY, Math.max(0, Math.round(target.localY)));
+
+    return queryNodeForLocationSafe(
+      this.cdp,
+      {
+        x: Math.round(clampedLocalX + pageX),
+        y: Math.round(clampedLocalY + pageY),
+        includeUserAgentShadowDOM: false,
+        ignorePointerEventsNone: false,
+      },
+      target.cdpSessionId,
+    );
+  }
+
+  private mapLocalRectToRoot(rect: SelectRect, target: OopifHitTestResult): SelectRect {
+    return {
+      x: rect.x * target.scaleX + target.originX,
+      y: rect.y * target.scaleY + target.originY,
+      width: rect.width * target.scaleX,
+      height: rect.height * target.scaleY,
+    };
+  }
+
+  private async tryOpenNativeSelect(
+    located: CdpNodeForLocationResult,
+    target: OopifHitTestResult,
+  ): Promise<OpenedSelectInfo | null> {
+    const sessionId = target.cdpSessionId;
+    const hitBackendId = located.backendNodeId;
+    const hitNodeId = located.nodeId;
     if (
       (typeof hitBackendId !== 'number' || hitBackendId <= 0) &&
       (typeof hitNodeId !== 'number' || hitNodeId <= 0)
@@ -706,7 +1179,7 @@ export class RemoteInputDispatcher {
       described = await this.cdp.send<CdpDescribeNodeResult>(
         'DOM.describeNode',
         describeParams,
-        this.cdpSessionId,
+        sessionId,
       );
     } catch {
       return null;
@@ -729,7 +1202,7 @@ export class RemoteInputDispatcher {
           const doc = await this.cdp.send<CdpGetDocumentResult>(
             'DOM.getDocument',
             { depth: -1, pierce: true },
-            this.cdpSessionId,
+            sessionId,
           );
           if (doc?.root) {
             selectNode = findAncestorSelect(doc.root, lookupId, null);
@@ -758,7 +1231,7 @@ export class RemoteInputDispatcher {
 
     // Focus the <select> element directly via CDP without dispatching a native mouse click.
     try {
-      await this.cdp.send('DOM.focus', { backendNodeId: selectBackendNodeId }, this.cdpSessionId);
+      await this.cdp.send('DOM.focus', { backendNodeId: selectBackendNodeId }, sessionId);
     } catch {
       // Best-effort focus.
     }
@@ -767,18 +1240,18 @@ export class RemoteInputDispatcher {
       this.redactor.isTaintedNode(selectBackendNodeId) ||
       selectAttrs.get(FISH_MASKED_ATTR)?.trim() === '1';
 
-    let rect = await this.readNodeRect(selectBackendNodeId);
+    const localRect = await this.readNodeRect(selectBackendNodeId, sessionId);
 
     // When untainted and non-sensitive, read live DOM selection state via scoped callFunctionOn;
     // otherwise stay strictly in pure-CDP DOM metadata (never executing page JS on tainted sessions).
     if (!this.redactor.isSessionTainted() && !isSensitiveSelect) {
-      const liveSelect = await this.tryReadLiveSelectState(selectBackendNodeId);
+      const liveSelect = await this.tryReadLiveSelectState(selectBackendNodeId, sessionId);
       if (liveSelect) {
         if (liveSelect.disabled) {
           return null;
         }
         return {
-          rect: liveSelect.rect ?? rect,
+          rect: this.mapLocalRectToRoot(liveSelect.rect ?? localRect, target),
           options: liveSelect.options,
           selectedValues: liveSelect.selectedValues,
           multiple: liveSelect.multiple,
@@ -788,9 +1261,10 @@ export class RemoteInputDispatcher {
     }
 
     const extracted = extractSelectOptionsFromDom(selectNode, this.redactor);
+    const mappedRect = this.mapLocalRectToRoot(localRect, target);
     if (isSensitiveSelect) {
       return {
-        rect,
+        rect: mappedRect,
         options: [],
         selectedValues: [],
         multiple: extracted.multiple,
@@ -799,7 +1273,7 @@ export class RemoteInputDispatcher {
     }
 
     return {
-      rect,
+      rect: mappedRect,
       options: extracted.options,
       selectedValues: extracted.selectedValues,
       multiple: extracted.multiple,
@@ -807,7 +1281,10 @@ export class RemoteInputDispatcher {
     };
   }
 
-  private async tryReadLiveSelectState(backendNodeId: number): Promise<{
+  private async tryReadLiveSelectState(
+    backendNodeId: number,
+    cdpSessionId?: string,
+  ): Promise<{
     disabled: boolean;
     rect?: SelectRect;
     options: SelectOption[];
@@ -818,7 +1295,7 @@ export class RemoteInputDispatcher {
       const resolved = await this.cdp.send<CdpResolveNodeResult>(
         'DOM.resolveNode',
         { backendNodeId },
-        this.cdpSessionId,
+        cdpSessionId,
       );
       const objectId = resolved?.object?.objectId;
       if (!objectId) {
@@ -854,7 +1331,7 @@ export class RemoteInputDispatcher {
           }`,
           returnByValue: true,
         },
-        this.cdpSessionId,
+        cdpSessionId,
       );
 
       const raw = resp?.result?.value;
@@ -923,12 +1400,15 @@ export class RemoteInputDispatcher {
     }
   }
 
-  private async readNodeRect(backendNodeId: number): Promise<SelectRect> {
+  private async readNodeRect(
+    backendNodeId: number,
+    cdpSessionId?: string,
+  ): Promise<SelectRect> {
     try {
       const box = await this.cdp.send<CdpBoxModelResult>(
         'DOM.getBoxModel',
         { backendNodeId },
-        this.cdpSessionId,
+        cdpSessionId,
       );
       const quad = box?.model?.border ?? box?.model?.content;
       if (quad) {
@@ -943,7 +1423,7 @@ export class RemoteInputDispatcher {
       const quads = await this.cdp.send<CdpContentQuadsResult>(
         'DOM.getContentQuads',
         { backendNodeId },
-        this.cdpSessionId,
+        cdpSessionId,
       );
       const first = quads?.quads?.[0];
       if (first) {
@@ -957,19 +1437,50 @@ export class RemoteInputDispatcher {
     return { x: 0, y: 0, width: 0, height: 0 };
   }
 
+  private async isDomNodeSensitive(
+    backendNodeId: number,
+    cdpSessionId?: string,
+  ): Promise<boolean> {
+    if (this.redactor.isTaintedNode(backendNodeId)) {
+      return true;
+    }
+    try {
+      const described = await this.cdp.send<CdpDescribeNodeResult>(
+        'DOM.describeNode',
+        { backendNodeId, depth: 0 },
+        cdpSessionId,
+      );
+      const domNode = described?.node;
+      if (!domNode) {
+        return false;
+      }
+      const tag = (domNode.localName ?? domNode.nodeName ?? '').toLowerCase();
+      const attrs = parseAttributes(domNode.attributes);
+      const isPassword =
+        tag === 'input' && attrs.get('type')?.trim().toLowerCase() === 'password';
+      const isMasked = attrs.get(FISH_MASKED_ATTR)?.trim() === '1';
+      return isPassword || isMasked;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Inspects the currently focused element via pure CDP (`Accessibility.getFullAXTree` + `DOM.describeNode`,
-   * with read-only untainted fallback) and marks the session tainted if it is `<input type="password">`
-   * or `[data-fish-masked="1"]`.
+   * Inspects the currently focused element in `targetSessionId` via pure CDP
+   * (`Accessibility.getFullAXTree` + `DOM.describeNode`, positive-only `focusedBackendNodeId`
+   * fallback for OSR OOPIFs, and read-only untainted `document.activeElement` fallback)
+   * and marks the session tainted if it is `<input type="password">` or `[data-fish-masked="1"]`.
    */
-  private async checkAndTaintActiveSensitiveField(): Promise<boolean> {
+  private async checkAndTaintActiveSensitiveField(
+    targetSessionId?: string,
+  ): Promise<boolean> {
     let foundFocusedAx = false;
 
     try {
       const axResp = await this.cdp.send<CdpFullAXTreeResult>(
         'Accessibility.getFullAXTree',
         {},
-        this.cdpSessionId,
+        targetSessionId,
       );
       const nodes = axResp?.nodes ?? [];
       let focusedNode: CdpAXNode | null = null;
@@ -989,11 +1500,14 @@ export class RemoteInputDispatcher {
       if (focusedNode) {
         foundFocusedAx = true;
         const backendNodeId = focusedNode.backendDOMNodeId;
+        const frameId =
+          focusedNode.frameId ??
+          (targetSessionId === this.focusedCdpSessionId ? this.focusedFrameId : undefined);
 
         if (isPasswordAXNode(focusedNode)) {
           this.redactor.markTainted();
           if (typeof backendNodeId === 'number' && backendNodeId > 0) {
-            this.redactor.addTaintedNode(backendNodeId);
+            this.redactor.addTaintedNode(backendNodeId, frameId, targetSessionId);
           }
           return true;
         }
@@ -1001,39 +1515,38 @@ export class RemoteInputDispatcher {
         if (typeof backendNodeId === 'number' && backendNodeId > 0) {
           if (this.redactor.isTaintedNode(backendNodeId)) {
             this.redactor.markTainted();
+            this.redactor.addTaintedNode(backendNodeId, frameId, targetSessionId);
             return true;
           }
 
-          try {
-            const described = await this.cdp.send<CdpDescribeNodeResult>(
-              'DOM.describeNode',
-              { backendNodeId, depth: 0 },
-              this.cdpSessionId,
-            );
-            const domNode = described?.node;
-            if (domNode) {
-              const tag = (domNode.localName ?? domNode.nodeName ?? '').toLowerCase();
-              const attrs = parseAttributes(domNode.attributes);
-              const isPassword =
-                tag === 'input' && attrs.get('type')?.trim().toLowerCase() === 'password';
-              const isMasked = attrs.get(FISH_MASKED_ATTR)?.trim() === '1';
-
-              if (isPassword || isMasked) {
-                this.redactor.markTainted();
-                this.redactor.addTaintedNode(backendNodeId);
-                return true;
-              }
-            }
-          } catch {
-            // Node may have detached between AX query and describeNode.
+          if (await this.isDomNodeSensitive(backendNodeId, targetSessionId)) {
+            this.redactor.markTainted();
+            this.redactor.addTaintedNode(backendNodeId, frameId, targetSessionId);
+            return true;
           }
         }
       }
     } catch {
-      // Fallback below when untainted.
+      // Fallback below.
     }
 
-    // Fallback for minimal CDP mocks that do not implement Accessibility.getFullAXTree:
+    // Positive-only fallback when AX tree omits `focused: true` on an OSR OOPIF:
+    // Only short-circuits if the tracked focusedBackendNodeId tests positive; otherwise
+    // continues to the untainted document.activeElement check below.
+    if (
+      !foundFocusedAx &&
+      this.focusedBackendNodeId !== null &&
+      targetSessionId === this.focusedCdpSessionId
+    ) {
+      const candidateId = this.focusedBackendNodeId;
+      if (await this.isDomNodeSensitive(candidateId, targetSessionId)) {
+        this.redactor.markTainted();
+        this.redactor.addTaintedNode(candidateId, this.focusedFrameId, targetSessionId);
+        return true;
+      }
+    }
+
+    // Fallback for minimal CDP mocks or OSR targets that do not expose AX focus:
     // NEVER execute JS when already tainted, and NEVER read element `.value`!
     if (!foundFocusedAx && !this.redactor.isSessionTainted()) {
       try {
@@ -1051,7 +1564,7 @@ export class RemoteInputDispatcher {
             })()`,
             returnByValue: true,
           },
-          this.cdpSessionId,
+          targetSessionId,
         );
         if (evalResp?.result?.value === true) {
           this.redactor.markTainted();

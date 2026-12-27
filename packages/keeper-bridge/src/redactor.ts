@@ -53,6 +53,7 @@ export interface TaintedNodeRecord {
 export interface OopifRedactionSession {
   cdpSessionId: string;
   frameId?: string;
+  parentCdpSessionId?: string;
   offsetX?: number;
   offsetY?: number;
 }
@@ -869,10 +870,14 @@ export class SessionRedactorGuard implements RedactorGuard {
     for (const session of oopifMap.values()) {
       let offsetX = session.offsetX;
       let offsetY = session.offsetY;
-      if (offsetX === undefined && offsetY === undefined && session.frameId) {
-        const resolved = await this.resolveIframeOffset(cdp, session.frameId);
-        offsetX = resolved.offsetX;
-        offsetY = resolved.offsetY;
+      if ((offsetX === undefined || offsetY === undefined) && session.frameId) {
+        const resolved = await this.resolveIframeOffset(
+          cdp,
+          session.frameId,
+          session.parentCdpSessionId,
+        );
+        offsetX ??= resolved.offsetX;
+        offsetY ??= resolved.offsetY;
       }
       const subRects = await this.collectRedactionRectsForSession(cdp, {
         cdpSessionId: session.cdpSessionId,
@@ -889,33 +894,44 @@ export class SessionRedactorGuard implements RedactorGuard {
   private async resolveIframeOffset(
     cdp: CdpSessionTransport,
     frameId: string,
+    parentCdpSessionId?: string,
   ): Promise<{ offsetX: number; offsetY: number }> {
     try {
-      const owner = await cdp.send<CdpGetFrameOwnerResult>('DOM.getFrameOwner', { frameId });
+      const owner = await cdp.send<CdpGetFrameOwnerResult>(
+        'DOM.getFrameOwner',
+        { frameId },
+        parentCdpSessionId,
+      );
       const backendNodeId = owner?.backendNodeId;
       if (typeof backendNodeId !== 'number' || !Number.isInteger(backendNodeId) || backendNodeId <= 0) {
         return { offsetX: 0, offsetY: 0 };
       }
 
       try {
-        const quadsResult = await cdp.send<CdpContentQuadsResult>('DOM.getContentQuads', {
-          backendNodeId,
-        });
-        const firstQuad = quadsResult?.quads?.[0];
-        if (firstQuad) {
-          const rect = quadToRect(firstQuad);
+        const boxResult = await cdp.send<CdpBoxModelResult>(
+          'DOM.getBoxModel',
+          { backendNodeId },
+          parentCdpSessionId,
+        );
+        const quad = boxResult?.model?.content ?? boxResult?.model?.border;
+        if (quad) {
+          const rect = quadToRect(quad);
           if (rect) {
             return { offsetX: rect.x, offsetY: rect.y };
           }
         }
       } catch {
-        // Fall through to DOM.getBoxModel
+        // Fall through to DOM.getContentQuads
       }
 
-      const boxResult = await cdp.send<CdpBoxModelResult>('DOM.getBoxModel', { backendNodeId });
-      const quad = boxResult?.model?.content ?? boxResult?.model?.border;
-      if (quad) {
-        const rect = quadToRect(quad);
+      const quadsResult = await cdp.send<CdpContentQuadsResult>(
+        'DOM.getContentQuads',
+        { backendNodeId },
+        parentCdpSessionId,
+      );
+      const firstQuad = quadsResult?.quads?.[0];
+      if (firstQuad) {
+        const rect = quadToRect(firstQuad);
         if (rect) {
           return { offsetX: rect.x, offsetY: rect.y };
         }

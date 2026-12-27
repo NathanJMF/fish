@@ -425,4 +425,128 @@ describe('FishAdblockEngine', () => {
       }).blocked,
     ).toBe(true);
   });
+
+  it('allows standard embedded auth/challenge iframe, script, XHR, and image URLs against bundled snapshots', () => {
+    const engine = new FishAdblockEngine({ useCache: false });
+    expect(engine.getStats().status).toBe('ready');
+
+    const cases: Array<{
+      url: string;
+      sourceUrl: string;
+      resourceType: ElectronResourceType;
+    }> = [
+      // google.com/recaptcha
+      {
+        url: 'https://www.google.com/recaptcha/api2/anchor?ar=1&k=example-sitekey',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'subFrame',
+      },
+      {
+        url: 'https://www.google.com/recaptcha/api2/bframe?hl=en&k=example-sitekey',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'subFrame',
+      },
+      {
+        url: 'https://www.google.com/recaptcha/api.js',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://www.google.com/recaptcha/enterprise.js',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://www.google.com/recaptcha/api2/reload?k=example-sitekey',
+        sourceUrl: 'https://www.google.com/recaptcha/api2/bframe?hl=en&k=example-sitekey',
+        resourceType: 'xhr',
+      },
+      {
+        url: 'https://www.google.com/recaptcha/api2/payload?p=example&k=example-sitekey',
+        sourceUrl: 'https://www.google.com/recaptcha/api2/bframe?hl=en&k=example-sitekey',
+        resourceType: 'image',
+      },
+      // recaptcha.net
+      {
+        url: 'https://www.recaptcha.net/recaptcha/api2/anchor?ar=1&k=example-sitekey',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'subFrame',
+      },
+      {
+        url: 'https://www.recaptcha.net/recaptcha/api.js',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://www.recaptcha.net/recaptcha/api2/reload?k=example-sitekey',
+        sourceUrl: 'https://www.recaptcha.net/recaptcha/api2/bframe?hl=en&k=example-sitekey',
+        resourceType: 'xhr',
+      },
+      // gstatic.com/recaptcha
+      {
+        url: 'https://www.gstatic.com/recaptcha/releases/example/recaptcha__en.js',
+        sourceUrl: 'https://www.google.com/recaptcha/api2/anchor?ar=1&k=example-sitekey',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://www.gstatic.com/recaptcha/api2/logo_48.png',
+        sourceUrl: 'https://www.google.com/recaptcha/api2/anchor?ar=1&k=example-sitekey',
+        resourceType: 'image',
+      },
+      // challenges.cloudflare.com
+      {
+        url: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/example/sitekey/auto/normal',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'subFrame',
+      },
+      {
+        url: 'https://challenges.cloudflare.com/turnstile/v0/api.js',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/flow/ov1/example',
+        sourceUrl:
+          'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/example/sitekey/auto/normal',
+        resourceType: 'xhr',
+      },
+      // js.hcaptcha.com
+      {
+        url: 'https://js.hcaptcha.com/1/api.js',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'script',
+      },
+      // newassets.hcaptcha.com
+      {
+        url: 'https://newassets.hcaptcha.com/captcha/v1/example/static/hcaptcha.html',
+        sourceUrl: 'https://example.com/login',
+        resourceType: 'subFrame',
+      },
+      {
+        url: 'https://newassets.hcaptcha.com/captcha/v1/example/hcaptcha-checkbox.js',
+        sourceUrl: 'https://newassets.hcaptcha.com/captcha/v1/example/static/hcaptcha.html',
+        resourceType: 'script',
+      },
+      {
+        url: 'https://newassets.hcaptcha.com/captcha/v1/example/static/themes/default/logo.png',
+        sourceUrl: 'https://newassets.hcaptcha.com/captcha/v1/example/static/hcaptcha.html',
+        resourceType: 'image',
+      },
+    ];
+
+    for (const tc of cases) {
+      const decision = engine.evaluateRequest({
+        url: tc.url,
+        sourceUrl: tc.sourceUrl,
+        resourceType: tc.resourceType,
+      });
+      expect(decision.blocked, `expected ${tc.resourceType} ${tc.url} to be allowed`).toBe(false);
+      expect(decision.reason).toBe('allowed');
+    }
+
+    const stats = engine.getStats();
+    expect(stats.totalBlocked).toBe(0);
+    expect(stats.malwareBlocked).toBe(0);
+    expect(stats.adsBlocked).toBe(0);
+  });
 });

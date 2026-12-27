@@ -500,10 +500,297 @@ async function getFocusedBackendNodeId(
   }
 }
 
+type OopifIsolatedOpResult =
+  | { available: false }
+  | { available: true; handled: boolean };
+
+/**
+ * Caches `${cdpSessionId}::${frameId} -> executionContextId` per `CdpSessionTransport`
+ * to avoid allocating a new Blink `DOMWrapperWorld` + V8 `Context` on every secret fill/clear.
+ */
+const keeperIsolatedWorldCache = new WeakMap<CdpSessionTransport, Map<string, number>>();
+
+function getKeeperWorldCache(cdp: CdpSessionTransport): Map<string, number> {
+  let map = keeperIsolatedWorldCache.get(cdp);
+  if (!map) {
+    map = new Map<string, number>();
+    keeperIsolatedWorldCache.set(cdp, map);
+  }
+  return map;
+}
+
+async function resolveOopifIsolatedWorldId(
+  cdp: CdpSessionTransport,
+  frameId: string,
+  cdpSessionId: string,
+  forceRefresh = false,
+): Promise<number | null> {
+  const cache = getKeeperWorldCache(cdp);
+  const key = `${cdpSessionId}::${frameId}`;
+  if (!forceRefresh) {
+    const cached = cache.get(key);
+    if (typeof cached === 'number') {
+      return cached;
+    }
+  } else {
+    cache.delete(key);
+  }
+
+  try {
+    const world = await cdp.send<{ executionContextId?: number }>(
+      'Page.createIsolatedWorld',
+      {
+        frameId,
+        worldName: 'fish_keeper_oopif',
+        grantUniveralAccess: false,
+      },
+      cdpSessionId,
+    );
+    if (typeof world?.executionContextId === 'number') {
+      cache.set(key, world.executionContextId);
+      return world.executionContextId;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+type ResolvedKeeperNode =
+  | { available: false }
+  | { available: true; objectId: string | null };
+
+async function resolveNodeInKeeperIsolatedWorld(
+  cdp: CdpSessionTransport,
+  frameId: string,
+  backendNodeId: number,
+  cdpSessionId: string,
+): Promise<ResolvedKeeperNode> {
+  const cache = getKeeperWorldCache(cdp);
+  const key = `${cdpSessionId}::${frameId}`;
+  const hadCached = cache.has(key);
+  let worldAvailable = false;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const executionContextId = await resolveOopifIsolatedWorldId(
+      cdp,
+      frameId,
+      cdpSessionId,
+      attempt > 0,
+    );
+    if (executionContextId === null) {
+      return worldAvailable ? { available: true, objectId: null } : { available: false };
+    }
+    worldAvailable = true;
+    try {
+      const resolved = await cdp.send<{ object?: { objectId?: string } }>(
+        'DOM.resolveNode',
+        { backendNodeId, executionContextId },
+        cdpSessionId,
+      );
+      const objectId = resolved?.object?.objectId;
+      if (objectId) {
+        return { available: true, objectId };
+      }
+      if (hadCached && attempt === 0) {
+        cache.delete(key);
+        continue;
+      }
+      return { available: true, objectId: null };
+    } catch {
+      if (hadCached && attempt === 0) {
+        cache.delete(key);
+        continue;
+      }
+      return { available: true, objectId: null };
+    }
+  }
+  return { available: true, objectId: null };
+}
+
+async function clearInputInOopifIsolatedWorld(
+  cdp: CdpSessionTransport,
+  frameId: string,
+  backendNodeId: number,
+  cdpSessionId: string,
+): Promise<OopifIsolatedOpResult> {
+  const resolved = await resolveNodeInKeeperIsolatedWorld(
+    cdp,
+    frameId,
+    backendNodeId,
+    cdpSessionId,
+  );
+  if (!resolved.available) {
+    return { available: false };
+  }
+  if (!resolved.objectId) {
+    return { available: true, handled: false };
+  }
+  const { objectId } = resolved;
+  try {
+    const callRes = await cdp.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId,
+        functionDeclaration: `function() {
+          const doc = this.ownerDocument || document;
+          const win = doc.defaultView || window;
+          const nonText = new Set(['button','submit','reset','checkbox','radio','range','color','file','image','hidden']);
+          if (this instanceof win.HTMLTextAreaElement || (this instanceof win.HTMLInputElement && !nonText.has((this.type || '').toLowerCase()))) {
+            if (this.disabled || this.readOnly) return true;
+            const len = this.value.length;
+            if (len > 0) {
+              if (typeof this.setRangeText === 'function') {
+                try { this.setRangeText('', 0, len, 'end'); } catch { this.value = ''; }
+              } else {
+                this.value = '';
+              }
+              this.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+            }
+            return true;
+          }
+          if (this instanceof win.HTMLElement && this.isContentEditable) {
+            this.textContent = '';
+            this.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+            return true;
+          }
+          return false;
+        }`,
+        returnByValue: true,
+        silent: true,
+      },
+      cdpSessionId,
+    );
+    return {
+      available: true,
+      handled: !callRes?.exceptionDetails && callRes?.result?.value === true,
+    };
+  } catch {
+    return { available: true, handled: false };
+  } finally {
+    await cdp.send('Runtime.releaseObject', { objectId }, cdpSessionId).catch(() => {});
+  }
+}
+
+async function insertSecretInOopifIsolatedWorld(
+  cdp: CdpSessionTransport,
+  frameId: string,
+  backendNodeId: number,
+  secretText: string,
+  cdpSessionId: string,
+): Promise<OopifIsolatedOpResult> {
+  const resolved = await resolveNodeInKeeperIsolatedWorld(
+    cdp,
+    frameId,
+    backendNodeId,
+    cdpSessionId,
+  );
+  if (!resolved.available) {
+    return { available: false };
+  }
+  if (!resolved.objectId) {
+    return { available: true, handled: false };
+  }
+  const { objectId } = resolved;
+  try {
+    const callRes = await cdp.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId,
+        functionDeclaration: `function(val) {
+          if (!this.isConnected) return false;
+          const doc = this.ownerDocument || document;
+          const win = doc.defaultView || window;
+          const nonText = new Set(['button','submit','reset','checkbox','radio','range','color','file','image','hidden']);
+          if (!(this instanceof win.HTMLTextAreaElement || (this instanceof win.HTMLInputElement && !nonText.has((this.type || '').toLowerCase())))) return false;
+          if (this.disabled || this.readOnly) return false;
+          const cur = this.value;
+          const start = typeof this.selectionStart === 'number' ? this.selectionStart : cur.length;
+          const end = typeof this.selectionEnd === 'number' ? this.selectionEnd : cur.length;
+          if (typeof this.setRangeText === 'function') {
+            try { this.setRangeText(val, start, end, 'end'); } catch { this.value = cur.slice(0, start) + val + cur.slice(end); }
+          } else {
+            this.value = cur.slice(0, start) + val + cur.slice(end);
+          }
+          this.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+          return true;
+        }`,
+        arguments: [{ value: secretText }],
+        returnByValue: true,
+        silent: true,
+      },
+      cdpSessionId,
+    );
+    return {
+      available: true,
+      handled: !callRes?.exceptionDetails && callRes?.result?.value === true,
+    };
+  } catch {
+    return { available: true, handled: false };
+  } finally {
+    await cdp.send('Runtime.releaseObject', { objectId }, cdpSessionId).catch(() => {});
+  }
+}
+
 async function clearFocusedInput(
   cdp: CdpSessionTransport,
   cdpSessionId?: string,
+  targetInfo?: { frameId: string; backendNodeId: number },
 ): Promise<void> {
+  if (cdpSessionId !== undefined) {
+    if (targetInfo) {
+      const clearRes = await clearInputInOopifIsolatedWorld(
+        cdp,
+        targetInfo.frameId,
+        targetInfo.backendNodeId,
+        cdpSessionId,
+      );
+      if (clearRes.available) {
+        return;
+      }
+    }
+    // OSR-safe OOPIF fallback when isolated world is unavailable (e.g. minimal mocks).
+    await cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: 'rawKeyDown',
+        key: 'a',
+        code: 'KeyA',
+        modifiers: 2, // Control
+      },
+      cdpSessionId,
+    );
+    await cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: 'keyUp',
+        key: 'a',
+        code: 'KeyA',
+        modifiers: 2,
+      },
+      cdpSessionId,
+    );
+    await cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: 'rawKeyDown',
+        key: 'Backspace',
+        code: 'Backspace',
+      },
+      cdpSessionId,
+    );
+    await cdp.send(
+      'Input.dispatchKeyEvent',
+      {
+        type: 'keyUp',
+        key: 'Backspace',
+        code: 'Backspace',
+      },
+      cdpSessionId,
+    );
+    return;
+  }
+
   await cdp.send(
     'Input.dispatchKeyEvent',
     {
@@ -949,7 +1236,10 @@ export class ZeroLeakSecretInjector {
                   { backendNodeId: preInsertFocused },
                   effectiveCdpSessionId,
                 );
-                await clearFocusedInput(cdp, effectiveCdpSessionId);
+                await clearFocusedInput(cdp, effectiveCdpSessionId, {
+                  frameId: initialFrame.frameId,
+                  backendNodeId: preInsertFocused,
+                });
               } catch {
                 // Best-effort cleanup of hijacked element
               }
@@ -961,7 +1251,10 @@ export class ZeroLeakSecretInjector {
             }
 
             if (params.clear !== false) {
-              await clearFocusedInput(cdp, effectiveCdpSessionId);
+              await clearFocusedInput(cdp, effectiveCdpSessionId, {
+                frameId: initialFrame.frameId,
+                backendNodeId: target.backendNodeId,
+              });
             }
 
             // Re-verify controlEpoch + frame loaderId + URL right before Input.insertText
@@ -981,11 +1274,44 @@ export class ZeroLeakSecretInjector {
             }
 
             // Atomic CDP text insertion (secret string exists only transiently on call stack)
-            await cdp.send(
-              'Input.insertText',
-              { text: redeemed.value.toString('utf8') },
-              effectiveCdpSessionId,
-            );
+            if (effectiveCdpSessionId === undefined) {
+              await cdp.send(
+                'Input.insertText',
+                { text: redeemed.value.toString('utf8') },
+                effectiveCdpSessionId,
+              );
+            } else {
+              // OSR-safe OOPIF path: prefer cached isolated V8 world (`DOM.resolveNode` + `setRangeText`
+              // returning only boolean, avoiding Electron 35.7.5 OSR `0xC0000005` crash and page
+              // prototype tampering). Fall back to per-codepoint `type: 'char'` ONLY when isolated
+              // worlds are unavailable; fail closed if the target element is rejected.
+              const rawSecret = redeemed.value.toString('utf8');
+              const isolatedRes = await insertSecretInOopifIsolatedWorld(
+                cdp,
+                initialFrame.frameId,
+                target.backendNodeId,
+                rawSecret,
+                effectiveCdpSessionId,
+              );
+              if (isolatedRes.available) {
+                if (!isolatedRes.handled) {
+                  throw new SecretInjectionError(
+                    'INVALID_TARGET_ELEMENT',
+                    'Target OOPIF element is disabled, read-only, or no longer a text input',
+                    'invalid_input',
+                  );
+                }
+              } else {
+                const normalized = rawSecret.replace(/\r\n|\n/g, '\r');
+                for (const ch of normalized) {
+                  await cdp.send(
+                    'Input.dispatchKeyEvent',
+                    { type: 'char', text: ch },
+                    effectiveCdpSessionId,
+                  );
+                }
+              }
+            }
 
             // Post-insert focus verification: catch focus-jump triggered by input/keydown handlers
             const postInsertFocused = await getFocusedBackendNodeId(
@@ -1008,13 +1334,19 @@ export class ZeroLeakSecretInjector {
                   { backendNodeId: postInsertFocused },
                   effectiveCdpSessionId,
                 );
-                await clearFocusedInput(cdp, effectiveCdpSessionId);
+                await clearFocusedInput(cdp, effectiveCdpSessionId, {
+                  frameId: initialFrame.frameId,
+                  backendNodeId: postInsertFocused,
+                });
                 await cdp.send(
                   'DOM.focus',
                   { backendNodeId: target.backendNodeId },
                   effectiveCdpSessionId,
                 );
-                await clearFocusedInput(cdp, effectiveCdpSessionId);
+                await clearFocusedInput(cdp, effectiveCdpSessionId, {
+                  frameId: initialFrame.frameId,
+                  backendNodeId: target.backendNodeId,
+                });
               } catch {
                 // Best-effort cleanup
               }

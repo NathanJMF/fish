@@ -29,6 +29,7 @@ import {
   assertUploadPathAllowed,
   paintOpaqueMasks,
   paintSomBadges,
+  resolveElementViewportBox,
   type CdpAXNode,
   type CdpFrameTree,
 } from '../index.js';
@@ -1777,6 +1778,225 @@ describe('BrowserActionDriver security & behavior', () => {
       code: 'SECRET_TAINTED_BLOCKED',
     });
     expect(callOrder).toEqual(['getRedactionRects', 'DOM.getNodeForLocation']);
+
+    driver.dispose();
+  });
+
+  it('captures nested L2 OOPIFs in snapshots, resolves cumulative L2 viewport boxes & fail-closed redaction offsets, and uses OSR-safe OOPIF type/press/click/clickAt/move/scroll', async () => {
+    const cdp = new MockCdpTransport();
+    const redactor = new MockRedactorGuard();
+    const lock = new SessionLockImpl();
+
+    cdp.onMethod('Page.getFrameTree', () => ({
+      frameTree: {
+        frame: { id: 'main', url: 'https://origin-a.test/' },
+        childFrames: [
+          {
+            frame: {
+              id: 't-l1',
+              parentId: 'main',
+              url: 'https://origin-b.test/',
+              name: 'OuterFrame',
+            },
+          },
+        ],
+      } satisfies CdpFrameTree,
+    }));
+
+    cdp.onMethod('Target.setAutoAttach', (_params, sessionId) => {
+      if (sessionId === undefined) {
+        cdp.emit('Target.attachedToTarget', {
+          sessionId: 'sess-l1',
+          targetInfo: { targetId: 't-l1', type: 'iframe', url: 'https://origin-b.test/', title: 'OuterFrame' },
+        });
+      } else if (sessionId === 'sess-l1') {
+        cdp.emit(
+          'Target.attachedToTarget',
+          {
+            sessionId: 'sess-l2',
+            targetInfo: { targetId: 't-l2', type: 'iframe', url: 'https://origin-c.test/', title: 'InnerFrame' },
+          },
+          'sess-l1',
+        );
+      }
+      return {};
+    });
+
+    cdp.onMethod('Accessibility.getFullAXTree', (_params, sessionId) => {
+      if (sessionId === 'sess-l1') {
+        return {
+          nodes: [
+            { nodeId: 'r1', role: { value: 'RootWebArea' }, childIds: ['b1'] },
+            { nodeId: 'b1', role: { value: 'button' }, name: { value: 'L1 Action' }, backendDOMNodeId: 201 },
+          ] satisfies CdpAXNode[],
+        };
+      }
+      if (sessionId === 'sess-l2') {
+        return {
+          nodes: [
+            { nodeId: 'r2', role: { value: 'RootWebArea' }, frameId: 'ax-l2-frame', childIds: ['i2', 'b2'] },
+            { nodeId: 'i2', role: { value: 'textbox' }, name: { value: 'Nested Input' }, backendDOMNodeId: 301, frameId: 'ax-l2-frame' },
+            { nodeId: 'b2', role: { value: 'button' }, name: { value: 'L2 Submit' }, backendDOMNodeId: 302, frameId: 'ax-l2-frame' },
+          ] satisfies CdpAXNode[],
+        };
+      }
+      return {
+        nodes: [
+          { nodeId: 'r0', role: { value: 'RootWebArea' }, childIds: ['b0'] },
+          { nodeId: 'b0', role: { value: 'button' }, name: { value: 'Root Btn' }, backendDOMNodeId: 101 },
+        ] satisfies CdpAXNode[],
+      };
+    });
+
+    let failL1Owner = false;
+    cdp.onMethod('DOM.getFrameOwner', (params, sessionId) => {
+      if (sessionId === undefined && params?.['frameId'] === 't-l1') {
+        return failL1Owner ? {} : { backendNodeId: 500 };
+      }
+      if (sessionId === 'sess-l1' && (params?.['frameId'] === 't-l2' || params?.['frameId'] === 'ax-l2-frame')) {
+        return { backendNodeId: 600 };
+      }
+      return {};
+    });
+
+    cdp.onMethod('DOM.getBoxModel', (params, sessionId) => {
+      if (sessionId === undefined && params?.['backendNodeId'] === 500) {
+        return { model: { content: quadFromRect(100, 50, 500, 400) } };
+      }
+      if (sessionId === 'sess-l1' && params?.['backendNodeId'] === 600) {
+        return { model: { content: quadFromRect(40, 30, 300, 200) } };
+      }
+      if (sessionId === 'sess-l2' && params?.['backendNodeId'] === 301) {
+        return { model: { border: quadFromRect(10, 20, 120, 30) } };
+      }
+      if (sessionId === 'sess-l2' && params?.['backendNodeId'] === 302) {
+        return { model: { border: quadFromRect(10, 70, 80, 30) } };
+      }
+      return {};
+    });
+
+    cdp.onMethod('DOM.getNodeForLocation', (_params, sessionId) => {
+      if (sessionId === undefined) return { backendNodeId: 500 };
+      if (sessionId === 'sess-l1') return { backendNodeId: 600 };
+      if (sessionId === 'sess-l2') return { backendNodeId: 301 };
+      return {};
+    });
+
+    cdp.onMethod('DOM.describeNode', (params, sessionId) => {
+      if (sessionId === 'sess-l2' && params?.['backendNodeId'] === 301) {
+        return { node: { backendNodeId: 301, localName: 'input', attributes: ['type', 'text'] } };
+      }
+      if (sessionId === 'sess-l2' && params?.['backendNodeId'] === 302) {
+        return { node: { backendNodeId: 302, localName: 'button', attributes: [] } };
+      }
+      return { node: { backendNodeId: 1, localName: 'div', attributes: [] } };
+    });
+
+    const driver = new BrowserActionDriver({
+      sessionId: 'sess_nested_l2',
+      cdp,
+      redactor,
+      lock,
+      getViewport: () => ({ width: 1280, height: 720 }),
+    });
+
+    // 1. Snapshot discovers L1 (@f1e1) and nested L2 (@f2e1, @f2e2) with AX frameId preferred
+    const snap = await driver.snapshot({ mode: 'interactive', includeIframes: true });
+    expect(snap.yaml).toContain('@f1e1');
+    expect(snap.yaml).toContain('@f2e1');
+    expect(snap.yaml).toContain('@f2e2');
+
+    const l2InputRef = driver.snapshotEngine.resolveRef('@f2e1', snap.ariaEpoch);
+    expect(l2InputRef.cdpSessionId).toBe('sess-l2');
+    expect(l2InputRef.frameId).toBe('ax-l2-frame');
+
+    // 2. Cumulative L2 resolveElementViewportBox: L1(100,50) + L2(40,30) + input(10,20) = (150, 100)
+    const box = await resolveElementViewportBox(cdp, driver.snapshotEngine, l2InputRef);
+    expect(box).toEqual({ x: 150, y: 100, width: 120, height: 30, cx: 210, cy: 115 });
+
+    // 3. OSR-safe OOPIF type({ clear: true, submit: true }): execCommand clear + per-codepoint char + Enter rawKeyDown/char/keyUp (zero Input.insertText)
+    cdp.calls.length = 0;
+    await driver.type({ ref: '@f2e1', text: 'hi', clear: true, submit: true, epoch: snap.ariaEpoch });
+    expect(cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(false);
+    expect(
+      cdp.calls.some(
+        (c) =>
+          c.method === 'Runtime.evaluate' &&
+          c.sessionId === 'sess-l2' &&
+          String(c.params?.['expression']).includes("execCommand('selectAll')"),
+      ),
+    ).toBe(true);
+    const typedEvents = cdp.calls
+      .filter((c) => c.method === 'Input.dispatchKeyEvent' && c.sessionId === 'sess-l2')
+      .map((c) => ({
+        type: c.params?.['type'],
+        text: c.params?.['text'],
+        key: c.params?.['key'],
+        vkey: c.params?.['windowsVirtualKeyCode'],
+      }));
+    expect(typedEvents).toEqual([
+      { type: 'char', text: 'h', key: undefined, vkey: undefined },
+      { type: 'char', text: 'i', key: undefined, vkey: undefined },
+      { type: 'rawKeyDown', text: undefined, key: 'Enter', vkey: undefined },
+      { type: 'char', text: '\r', key: undefined, vkey: undefined },
+      { type: 'keyUp', text: undefined, key: 'Enter', vkey: undefined },
+    ]);
+
+    // 4. OSR-safe OOPIF press({ ref, key: 'Space' }) dispatches char ' '
+    cdp.calls.length = 0;
+    await driver.press({ ref: '@f2e1', key: 'Space', epoch: snap.ariaEpoch });
+    expect(
+      cdp.calls.filter((c) => c.method === 'Input.dispatchKeyEvent' && c.sessionId === 'sess-l2'),
+    ).toEqual([
+      expect.objectContaining({
+        method: 'Input.dispatchKeyEvent',
+        sessionId: 'sess-l2',
+        params: { type: 'char', text: ' ' },
+      }),
+    ]);
+
+    // 5. click() on editable OOPIF ref uses DOM.focus guard (zero Input.dispatchMouseEvent),
+    //    while click() on non-editable OOPIF button (@f2e2) dispatches normal mouse events to sess-l2
+    cdp.calls.length = 0;
+    await driver.click({ ref: '@f2e1', epoch: snap.ariaEpoch });
+    expect(cdp.calls.some((c) => c.method === 'DOM.focus' && c.params?.['backendNodeId'] === 301 && c.sessionId === 'sess-l2')).toBe(true);
+    expect(cdp.calls.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    cdp.calls.length = 0;
+    await driver.click({ ref: '@f2e2', epoch: snap.ariaEpoch });
+    expect(
+      cdp.calls
+        .filter((c) => c.method === 'Input.dispatchMouseEvent' && c.sessionId === 'sess-l2')
+        .map((c) => c.params?.['type']),
+    ).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+
+    // 6. clickAt() into L2 editable input uses hitTestPoint + DOM.focus guard; move() routes mouseMoved to sess-l2
+    cdp.calls.length = 0;
+    await driver.clickAt({ x: 180, y: 110 });
+    expect(cdp.calls.some((c) => c.method === 'DOM.focus' && c.params?.['backendNodeId'] === 301 && c.sessionId === 'sess-l2')).toBe(true);
+    expect(cdp.calls.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    cdp.calls.length = 0;
+    await driver.move({ x: 180, y: 110 });
+    expect(
+      cdp.calls.find((c) => c.method === 'Input.dispatchMouseEvent'),
+    ).toMatchObject({
+      sessionId: 'sess-l2',
+      params: { type: 'mouseMoved', x: 40, y: 30 },
+    });
+
+    // 7. scroll() invalidates OopifTargetRegistry geometry cache
+    const invalidateSpy = vi.spyOn(driver.snapshotEngine.getOopifRegistry(), 'invalidateGeometryCache');
+    await driver.scroll({ direction: 'down', amount: 200 });
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+    // 8. Fail-closed L2 redaction offset: when L1 owner fails, tainted clickAt MUST throw SECRET_TAINTED_BLOCKED
+    failL1Owner = true;
+    redactor.markTainted();
+    redactor.redactionRects = [{ x: 10, y: 20, width: 100, height: 30, frameId: 'ax-l2-frame' }];
+    await expect(driver.clickAt({ x: 900, y: 600 })).rejects.toMatchObject({
+      code: 'SECRET_TAINTED_BLOCKED',
+    });
 
     driver.dispose();
   });

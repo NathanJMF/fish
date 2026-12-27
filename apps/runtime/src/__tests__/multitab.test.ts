@@ -1067,7 +1067,7 @@ describe('Fish Runtime v0.3.0 Multi-Tab Support', () => {
     const ownerToken = started.localOwnerToken!;
 
     try {
-      // 1. Verify /api/v1/owner/info advertises tabs.v1, pointer.v1, and version 0.3.3
+      // 1. Verify /api/v1/owner/info advertises tabs.v1, pointer.v1, and version 0.3.4
       const infoRes = await sendOwnerHttps({
         port: ownerPort,
         method: 'GET',
@@ -1081,7 +1081,7 @@ describe('Fish Runtime v0.3.0 Multi-Tab Support', () => {
       expect((infoRes.json as { capabilities: string[]; fishVersion: string }).capabilities).toContain(
         'pointer.v1',
       );
-      expect((infoRes.json as { fishVersion: string }).fishVersion).toBe('0.3.3');
+      expect((infoRes.json as { fishVersion: string }).fishVersion).toBe('0.3.4');
 
       // 2. Create session via Owner HTTP
       const createRes = await sendOwnerHttps({
